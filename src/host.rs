@@ -275,7 +275,12 @@ fn connect_pasta(pasta: &Path, init_pid: u32) -> Result<(), String> {
         // ...and nothing from outside reaches the sandbox
         .args(["-t", "none", "-u", "none"])
         .args(["--dns-forward", PASTA_DNS]);
-    if let Some(dns) = host_dns {
+    // Older versions of pasta, such as Ubuntu 24.04's, don't have this
+    // option and always use the first nameserver, which is the one named
+    // here.
+    if let Some(dns) = host_dns
+        && pasta_has(pasta, "--dns-host")
+    {
         cmd.args(["--dns-host", &dns]);
     }
     let status = cmd
@@ -286,6 +291,22 @@ fn connect_pasta(pasta: &Path, init_pid: u32) -> Result<(), String> {
         return Err(format!("pasta failed ({status}); try --network=host"));
     }
     Ok(())
+}
+
+/// Whether this pasta knows `option`, going by its help. It stops at an
+/// option it doesn't know.
+fn pasta_has(pasta: &Path, option: &str) -> bool {
+    Command::new(pasta)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|help| {
+            [help.stdout, help.stderr].iter().any(|text| {
+                String::from_utf8_lossy(text)
+                    .split_whitespace()
+                    .any(|word| word == option)
+            })
+        })
 }
 
 fn nameservers(resolv_conf: &str) -> Vec<String> {
@@ -850,6 +871,25 @@ mod tests {
         assert!(dir.join("nonempty/inner").exists());
         assert!(!dir.join("root").exists() && !dir.join("spec.toml").exists());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn pasta_options_are_looked_up_in_its_help() {
+        use std::os::unix::fs::PermissionsExt;
+        // an older pasta, which stops at an option it doesn't know
+        let dir = env::temp_dir().join(format!("tupper-pasta-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("pasta");
+        fs::write(
+            &old,
+            "#!/bin/sh\necho '  --dns-forward ADDR\tForward DNS queries sent to ADDR'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&old, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(pasta_has(&old, "--dns-forward"));
+        assert!(!pasta_has(&old, "--dns-host"));
+        assert!(!pasta_has(&dir.join("missing"), "--dns-forward"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
