@@ -2,6 +2,13 @@
 name = "tupper"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Run apps in a lightweight sandbox built from unprivileged Linux namespaces"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/danielhejduk/Tupper"
+readme = "README.md"
+keywords = ["sandbox", "namespaces", "seccomp", "linux", "security"]
+categories = ["command-line-utilities", "os::linux-apis"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
