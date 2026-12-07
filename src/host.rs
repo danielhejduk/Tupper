@@ -13,28 +13,18 @@ use rustix::io::Errno;
 use rustix::process::{Signal, getgid, getuid, set_parent_process_death_signal};
 use rustix::thread::{UnshareFlags, unshare_unsafe};
 
-use crate::{Args, Context, exit_code};
-
-const DBUS_RULES: &[&str] = &[
-    "--talk=org.freedesktop.Notifications",
-    "--talk=org.freedesktop.portal.*",
-    "--talk=org.a11y.Bus",
-];
+use crate::spec::{DbusRules, SPEC_FILE, Spec};
+use crate::xdg;
+use crate::{Context, exit_code};
 
 pub const DBUS_SOCKET: &str = "bus";
+pub const INIT_FLAG: &str = "--x-init";
 
-pub fn run(args: &Args) -> Result<i32, String> {
-    if args.list {
-        return list();
-    }
-    if args.rm_state {
-        return rm_state(args.name.as_deref().expect("clap requires --name"));
-    }
-
+pub fn run(spec: &Spec) -> Result<i32, String> {
     let uid = getuid().as_raw();
     let gid = getgid().as_raw();
 
-    if let Some(name) = &args.name {
+    if let Some(name) = &spec.state {
         let home = state_home(name)?;
         DirBuilder::new()
             .recursive(true)
@@ -44,12 +34,11 @@ pub fn run(args: &Args) -> Result<i32, String> {
     }
 
     let rundir = RunDir::create(uid)?;
-    let _proxy = if args.no_dbus {
-        None
-    } else {
-        DbusProxy::start(&rundir.path.join(DBUS_SOCKET))
-    };
-
+    spec.save(&rundir.path)?;
+    let _proxy = spec
+        .dbus
+        .as_ref()
+        .and_then(|rules| DbusProxy::start(&rundir.path.join(DBUS_SOCKET), rules));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGQUIT] {
         signal_hook::flag::register(sig, Arc::new(AtomicBool::new(false)))
             .context(|| "installing signal handler")?;
@@ -59,13 +48,10 @@ pub fn run(args: &Args) -> Result<i32, String> {
 
     let mut init = Command::new("/proc/self/exe");
     init.arg0("tupper")
-        .arg("--x-init")
+        .arg(INIT_FLAG)
         .arg(&rundir.path)
-        .arg("--x-uid")
         .arg(uid.to_string())
-        .arg("--x-gid")
-        .arg(gid.to_string())
-        .args(env::args_os().skip(1));
+        .arg(gid.to_string());
 
     // prctl is async-safe and allocates nothing
     unsafe {
@@ -100,24 +86,14 @@ fn enter_namespaces(uid: u32, gid: u32) -> Result<(), String> {
 }
 
 pub fn state_root() -> Result<PathBuf, String> {
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let data = match data {
-        Some(dir) => dir,
-        None => {
-            let home = env::var_os("HOME").ok_or("HOME is not set")?;
-            PathBuf::from(home).join(".local/share")
-        }
-    };
-    Ok(data.join("tupper"))
+    Ok(xdg::data_home()?.join("tupper"))
 }
 
 pub fn state_home(name: &str) -> Result<PathBuf, String> {
     Ok(state_root()?.join(name).join("home"))
 }
 
-fn list() -> Result<i32, String> {
+pub fn list() -> Result<i32, String> {
     let root = state_root()?;
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -130,13 +106,11 @@ fn list() -> Result<i32, String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
-    for name in names {
-        println!("{name}");
-    }
+    crate::print_out(&names.iter().map(|n| format!("{n}\n")).collect::<String>())?;
     Ok(0)
 }
 
-fn rm_state(name: &str) -> Result<i32, String> {
+pub fn rm_state(name: &str) -> Result<i32, String> {
     let dir = state_root()?.join(name);
     if !dir.exists() {
         return Err(format!("no sandbox named '{name}'"));
@@ -183,6 +157,7 @@ impl RunDir {
 
     fn remove(&self) {
         let _ = fs::remove_file(self.path.join(DBUS_SOCKET));
+        let _ = fs::remove_file(self.path.join(SPEC_FILE));
         let _ = fs::remove_dir(self.path.join("root"));
         let _ = fs::remove_dir(&self.path);
     }
@@ -197,7 +172,7 @@ impl Drop for RunDir {
 struct DbusProxy(Child);
 
 impl DbusProxy {
-    fn start(socket: &Path) -> Option<Self> {
+    fn start(socket: &Path, rules: &DbusRules) -> Option<Self> {
         let address = match env::var("DBUS_SESSION_BUS_ADDRESS") {
             Ok(addr) if !addr.is_empty() => addr,
             _ => {
@@ -215,13 +190,14 @@ impl DbusProxy {
             .arg(&address)
             .arg(socket)
             .arg("--filter")
-            .args(DBUS_RULES)
+            .args(rules.talk.iter().map(|name| format!("--talk={name}")))
+            .args(rules.own.iter().map(|name| format!("--own={name}")))
             .stdin(Stdio::null())
             .spawn();
         let mut proxy = match child {
             Ok(child) => DbusProxy(child),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                warn("xdg-dbus-proxy no found; D-Bus disabled (install it, or pass --no-dbus)");
+                warn("xdg-dbus-proxy not found; D-Bus disabled (install it, or pass --no-dbus)");
                 return None;
             }
             Err(err) => {

@@ -1,0 +1,17 @@
+description = "Base for web browsers: network, downloads folder, nested sandboxes"
+abstract = true
+extends = "gui"
+
+[permissions]
+network = true
+seccomp = "nested"
+
+[dbus]
+talk = [
+  "org.freedesktop.ScreenSaver",
+  "org.freedesktop.FileManager1",
+]
+own = ["org.mpris.MediaPlayer2.*"]
+
+[filesystem]
+bind = ["?${XDG_DOWNLOAD_DIR}"]

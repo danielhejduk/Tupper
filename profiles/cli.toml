@@ -1,0 +1,12 @@
+description = "Base for command-line tools: the current directory, no desktop access"
+abstract = true
+
+[permissions]
+wayland = false
+audio = false
+gpu = false
+dbus = false
+seccomp = "strict"
+
+[filesystem]
+bind = ["${CWD}"]

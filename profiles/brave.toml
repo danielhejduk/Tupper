@@ -1,0 +1,7 @@
+description = "Brave web browser"
+extends = "browser"
+command = ["brave", "--ozone-platform-hint=auto"]
+state = "brave"
+
+[desktop]
+source = ["brave-browser.desktop", "brave.desktop", "com.brave.Browser.desktop"]

@@ -1,0 +1,5 @@
+description = "No network: only a private loopback interface"
+abstract = true
+
+[permissions]
+network = false

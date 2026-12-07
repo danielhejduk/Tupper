@@ -1,0 +1,10 @@
+description = "Steam game store and launcher"
+extends = "games"
+command = ["steam"]
+state = "steam"
+
+[permissions]
+x11 = true
+
+[desktop]
+source = ["steam.desktop", "com.valvesoftware.Steam.desktop"]

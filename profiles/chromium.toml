@@ -1,0 +1,7 @@
+description = "Chromium web browser"
+extends = "browser"
+command = ["chromium", "--ozone-platform-hint=auto"]
+state = "chromium"
+
+[desktop]
+source = ["chromium.desktop", "chromium-browser.desktop", "org.chromium.Chromium.desktop"]

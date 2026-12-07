@@ -17,7 +17,9 @@ use rustix::process::{Pid, WaitOptions, pivot_root, wait};
 use rustix::thread::{UnshareFlags, set_no_new_privs, unshare_unsafe};
 
 use crate::host::{DBUS_SOCKET, state_home, warn};
-use crate::{Args, Context, exit_code};
+use crate::seccomp::Filter;
+use crate::spec::Spec;
+use crate::{Context, exit_code};
 
 const PRIVATE_DIRS: &[(&str, u32)] = &[
     ("/home", 0o755),
@@ -36,26 +38,27 @@ const KEEP_PATHS: &[&str] = &[
 
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
 
-pub fn run(args: &Args, rundir: &Path, uid: u32, gid: u32) -> Result<i32, String> {
-    let mut sandbox = Sandbox::new(args, rundir, uid)?;
+pub fn run(spec: &Spec, rundir: &Path, uid: u32, gid: u32) -> Result<i32, String> {
+    let mut sandbox = Sandbox::new(spec, rundir, uid)?;
+    let filter = Filter::new(spec.seccomp)?;
 
     let mut flags = UnshareFlags::NEWNS | UnshareFlags::NEWIPC;
-    if args.no_network {
+    if !spec.network {
         flags |= UnshareFlags::NEWNET;
     }
 
     unsafe { unshare_unsafe(flags) }.context(|| "creating mount namespace")?;
-    if args.no_network {
+    if !spec.network {
         loopback_up().context(|| "bringing up loopback interface")?;
     }
 
-    sandbox.build(args)?;
+    sandbox.build(spec)?;
     sandbox.enter()?;
 
-    match sandbox.spawn(args, uid, gid) {
+    match sandbox.spawn(spec, filter, uid, gid) {
         Ok(app) => reap_until(app),
         Err(err) => {
-            eprintln!("tupper: running {}: {err}", args.cmd[0]);
+            eprintln!("tupper: running {}: {err}", spec.command[0]);
             Ok(if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
         }
     }
@@ -73,7 +76,7 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(args: &Args, rundir: &Path, uid: u32) -> Result<Self, String> {
+    fn new(spec: &Spec, rundir: &Path, uid: u32) -> Result<Self, String> {
         let root = rundir.join("root");
         let root = fs::canonicalize(&root).context(|| format!("resolving {}", root.display()))?;
 
@@ -95,7 +98,7 @@ impl Sandbox {
             .and_then(|d| fs::canonicalize(d).ok())
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
 
-        let dbus_socket = Some(rundir.join(DBUS_SOCKET)).filter(|s| !args.no_dbus && s.exists());
+        let dbus_socket = Some(rundir.join(DBUS_SOCKET)).filter(|s| spec.dbus.is_some() && s.exists());
 
         Ok(Sandbox {
             root,
@@ -117,7 +120,7 @@ impl Sandbox {
         self.private.iter().any(|dir| path.starts_with(dir))
     }
 
-    fn build(&mut self, args: &Args) -> Result<(), String> {
+    fn build(&mut self, spec: &Spec) -> Result<(), String> {
         mount_change("/", MountPropagationFlags::REC | MountPropagationFlags::PRIVATE)
             .context(|| "making mounts private")?;
 
@@ -137,7 +140,7 @@ impl Sandbox {
         let proc_dir = self.inside(Path::new("/proc"));
         mount("proc", &proc_dir, "proc", nosuid_nodev() | MountFlags::NOEXEC, None)
             .context(|| "mounting /proc")?;
-        self.build_dev(!args.no_gpu)?;
+        self.build_dev(spec)?;
 
         for (dir, mode) in PRIVATE_DIRS {
             if let Ok(dir) = fs::canonicalize(dir) {
@@ -147,7 +150,7 @@ impl Sandbox {
 
         let home = self.home.clone();
         self.private_dir(&home, 0o700)?;
-        if let Some(name) = &args.name {
+        if let Some(name) = &spec.state {
             bind(&state_home(name)?, &self.inside(&home), false)?;
         }
         self.env.push(("HOME", Some(home.display().to_string())));
@@ -163,19 +166,19 @@ impl Sandbox {
             }
         }
 
-        self.share_desktop(&args)?;
-
-        for (paths, ro) in [(&args.bind, false), (&args.ro_bind, true)] {
-            for path in paths {
-                let src = fs::canonicalize(path)
-                    .context(|| format!("--bind/--ro-bind {}", path.display()))?;
-                self.share(&src, ro)?;
-            }
+        self.share_desktop(spec)?;
+        for bind in &spec.binds {
+            let src = match fs::canonicalize(&bind.path) {
+                Ok(src) => src,
+                Err(_) if bind.optional => continue,
+                Err(err) => return Err(format!("sharing {}: {err}", bind.path.display())),
+            };
+            self.share(&src, bind.ro)?;
         }
         Ok(())
     }
 
-    fn build_dev(&self, gpu: bool) -> Result<(), String> {
+    fn build_dev(&self, spec: &Spec) -> Result<(), String> {
         let dev = self.inside(Path::new("/dev"));
         tmpfs(&dev, 0o755)?;
 
@@ -211,7 +214,17 @@ impl Sandbox {
             symlink(target, dev.join(link)).context(|| format!("creating /dev/{link}"))?;
         }
 
-        if gpu {
+        for src in &spec.devices {
+            let target = dev.join(src.strip_prefix("/dev").unwrap_or(src));
+            if src.is_dir() {
+                mkdir(&target, 0o755)?;
+                bind(src, &target, false)?;
+            } else {
+                bind_file(src, &target)?;
+            }
+        }
+
+        if spec.gpu {
             let dri = Path::new("/dev/dri");
             if dri.is_dir() {
                 mkdir(&dev.join("dri"), 0o755)?;
@@ -235,7 +248,7 @@ impl Sandbox {
         Ok(())
     }
 
-    fn share_desktop(&mut self, args: &Args) -> Result<(), String> {
+    fn share_desktop(&mut self, spec: &Spec) -> Result<(), String> {
         for var in ["DISPLAY", "XAUTHORITY", "SSH_AUTH_SOCK", "PULSE_SERVER"] {
             self.env.push((var, None));
         }
@@ -244,8 +257,20 @@ impl Sandbox {
         let host_runtime = self.host_runtime_dir.clone();
         let in_runtime = |name: &str| host_runtime.as_ref().map(|d| d.join(name));
 
+        if let Some(x11) = &spec.x11 {
+            match &x11.socket {
+                Some(socket) => self.share(socket, false)?,
+                None => warn("no X11 socket found in /tmp/.X11-unix; X11 may not work"),
+            }
+            self.env.push(("DISPLAY", Some(x11.display.clone())));
+            if let Some(auth) = &x11.xauthority {
+                self.share(auth, true)?;
+                self.env.push(("XAUTHORITY", Some(auth.display().to_string())));
+            }
+        }
+
         self.env.push(("WAYLAND_DISPLAY", None));
-        if !args.no_wayland {
+        if spec.wayland {
             let display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
             let src = if display.starts_with('/') {
                 Some(PathBuf::from(&display))
@@ -263,7 +288,7 @@ impl Sandbox {
             }
         }
 
-        if !args.no_audio {
+        if spec.audio {
             let mut found = false;
             for name in ["pipewire-0", "pulse/native"] {
                 if let Some(src) = in_runtime(name).filter(|s| s.exists()) {
@@ -318,10 +343,17 @@ impl Sandbox {
         Ok(())
     }
 
-    fn spawn(&self, args: &Args, uid: u32, gid: u32) -> std::io::Result<Pid> {
-        let (program, program_args) = args.cmd.split_first().expect("clap required CMD");
+    fn spawn(&self, spec: &Spec, filter: Option<Filter>, uid: u32, gid: u32) -> std::io::Result<Pid> {
+        let (program, program_args) = spec.command.split_first().expect("spec has a command");
         let mut cmd = Command::new(program);
         cmd.args(program_args);
+        cmd.env_clear();
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+        cmd.env("TUPPER_SANDBOX", "1");
+        match &spec.profile {
+            Some(profile) => cmd.env("TUPPER_PROFILE", profile),
+            None => cmd.env_remove("TUPPER_PROFILE"),
+        };
         for (key, value) in &self.env {
             match value {
                 Some(value) => cmd.env(key, value),
@@ -341,6 +373,9 @@ impl Sandbox {
                 fs::write("/proc/self/uid_map", &uid_map)?;
                 fs::write("/proc/self/gid_map", &gid_map)?;
                 set_no_new_privs(true)?;
+                if let Some(filter) = &filter {
+                    filter.install()?;
+                }
                 Ok(())
             });
         }
@@ -374,6 +409,9 @@ fn mkdir(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 fn touch(path: &Path) -> Result<(), String> {
+    if path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         mkdir(parent, 0o755)?;
     }

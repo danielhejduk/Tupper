@@ -5,5 +5,9 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "net", "process", "thread", "pipe"] }
+seccompiler = "0.5"
+serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4.6"
+toml = "1"

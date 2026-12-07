@@ -1,0 +1,13 @@
+description = "Firefox web browser"
+extends = "browser"
+command = ["firefox"]
+state = "firefox"
+
+[dbus]
+own = ["org.mozilla.firefox.*"]
+
+[env.set]
+MOZ_ENABLE_WAYLAND = "1"
+
+[desktop]
+source = ["firefox.desktop", "org.mozilla.firefox.desktop", "firefox-esr.desktop"]

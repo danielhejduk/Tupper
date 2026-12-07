@@ -1,0 +1,74 @@
+description = "Defaults inherited by every profile"
+abstract = true
+
+[permissions]
+wayland = true
+x11 = false
+audio = true
+gpu = true
+network = true
+dbus = true
+seccomp = "default"
+
+[devices]
+webcam = false
+input = false
+hidraw = false
+usb = false
+
+[dbus]
+talk = [
+    "org.freedesktop.Notifications",
+    "org.freedesktop.portal.*",
+    "org.a11y.Bus",
+]
+
+[env]
+pass = [
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_*",
+    "TZ",
+    "TZDIR",
+    "LOCALE_ARCHIVE",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DESKTOP_SESSION",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    # look and feel
+    "GTK_THEME",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+    "XMODIFIERS",
+    "QT_QPA_PLATFORM",
+    "QT_QPA_PLATFORMTHEME",
+    "QT_STYLE_OVERRIDE",
+    "QT_SCALE_FACTOR",
+    "QT_AUTO_SCREEN_SCALE_FACTOR",
+    "QT_ENABLE_HIGHDPI_SCALING",
+    "GDK_SCALE",
+    "GDK_DPI_SCALE",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    # graphics drivers
+    "LIBVA_DRIVER_NAME",
+    "VDPAU_DRIVER",
+    "LIBGL_DRIVERS_PATH",
+    "__GLX_VENDOR_LIBRARY_NAME",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "MESA_*",
+]

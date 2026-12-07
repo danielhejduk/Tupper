@@ -1,0 +1,24 @@
+description = "Base for games: controllers, GPU, no syscall filter"
+abstract = true
+extends = "gui"
+
+[permissions]
+network = true
+gpu = true
+audio = true
+seccomp = "off"
+
+[devices]
+input = true
+hidraw = true
+# virtual controllers (Steam Input)
+paths = ["?/dev/uinput"]
+
+[dbus]
+talk = [
+    "org.freedesktop.ScreenSaver",
+    "com.feralinteractive.GameMode",
+]
+
+[filesystem]
+ro_bind = ["?/run/udev"]
