@@ -15,23 +15,56 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+use clap::builder::Styles;
+use clap::builder::styling::{AnsiColor, Effects};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::profile::{Library, Network, Profile};
 use crate::seccomp::Preset;
 use crate::spec::Spec;
 
-/// Run apps in a lightweight sandbox built from unprivileged namespaces.
-///
-/// `tupper CMD...` runs a command with the default profile, `tupper run
-/// PROFILE` runs an app from its profile, and `tupper -p PROFILE CMD...`
-/// applies any profile, templates included, to a command of your choice.
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Cyan.on_default())
+    .valid(AnsiColor::Cyan.on_default())
+    .invalid(AnsiColor::Yellow.on_default())
+    .error(AnsiColor::Red.on_default().effects(Effects::BOLD));
+
+const EXAMPLES: &str = "\
+Examples:
+    tupper firefox                      Run a command with the default profile
+    tupper run firefox                  Run an app from its profile
+    tupper -p cli --no-network ./tool   Apply a profile to a command of your choice
+    tupper -n work run firefox          Keep the app's home across runs, as 'work'
+    tuppoer --network=pasta some-app    Internet, but not the host's localhost
+    tupper ps                           List running sandboxes";
+
+const SHORT_FOOTER: &str = "\
+Every permission and device flag has a --no-* form that denies it.
+Use --help for details and more examples, `tupper help <COMMAND>` for a command.";
+
+const LONG_FOOTER: &str = "\
+More examples:
+    tupper --bind ~/Data --ro-bind ~/Music app  Share host paths with the sandbox
+    tupper --env EDITOR --env LANG=C app        Pass or set enviromnent variables
+    tupper show firefox --no-gpu                Preview a profile with an override
+    tupper install-desktop firefox --replace    Sandbox the app from your menu
+    tupper enter 1234                           Open a shell inside a sandbox
+
+A flag on the command line overrides what the profile says. Profiles are looked up by name in ~/.config/tupper/profiles, then the system and built-in ones; `tupper profiles` lists them. Run `tupper check` to see which protections this system supports.";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "tupper",
     version,
+    styles = STYLES,
     args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true,
+    after_help = format!("{EXAMPLES}\n\n{SHORT_FOOTER}"),
+    after_long_help = format!("{EXAMPLES}\n\n{LONG_FOOTER}"),
 )]
 struct Cli {
     #[command(subcommand)]
