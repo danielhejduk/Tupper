@@ -1,4 +1,4 @@
-description = "Base for games: controllers, GPU, no syscall filter"
+description = "Base for games: controllers, GPU, nested sandboxes for Steam and Proton"
 abstract = true
 extends = "gui"
 
@@ -6,7 +6,8 @@ extends = "gui"
 network = true
 gpu = true
 audio = true
-seccomp = "off"
+# Steam and Proton build sandboxes of their own (pressure-vessel)
+seccomp = "nested"
 
 [devices]
 input = true

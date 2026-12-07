@@ -1,19 +1,24 @@
-//! System call filtering with seccomp, built with the `seccompiler` crate.
+//! System call filtering with seccomp.
 //!
-//! Each preset denies a list of system calls and allows everything else.
-//! seccompiler gives every filter a single action for the calls it matches,
-//! so a preset is installed as up to three filters, one per error code.
+//! Each preset denies a list of system calls and allows the rest. The
+//! filter is a classic BPF program assembled here rather than by a library,
+//! so that it can cover every way into the kernel on x86_64:
 //!
-//! The filters are built for x86_64. Calls from any other ABI, including
-//! 32-bit code on a 64-bit kernel, kill the process.
+//! - 64-bit calls get the preset's rules.
+//! - x32 calls (64-bit ABI, numbers with bit 30 set) get ENOSYS. They report
+//!   the same architecture as 64-bit calls but use other numbers, so without
+//!   this check they would skip every rule.
+//! - 32-bit (i386) calls, from 32-bit programs or `int 0x80`, get the same
+//!   rules under their own numbers. The `strict` preset kills them instead,
+//!   because its socket rule can't see the arguments of i386 `socketcall`.
+//! - Calls newer than the newest one this filter knows get ENOSYS, so a
+//!   kernel that adds another way to mount or chroot doesn't open a hole.
+//!   Programs treat ENOSYS as "not supported here" and fall back.
+//!
+//! Any other architecture kills the process.
 
-use std::collections::BTreeMap;
 use std::io;
 
-use seccompiler::{
-    BpfProgram, SeccompAction, SeccompCmpArgLen as Len, SeccompCmpOp as Op,
-    SeccompCondition as Cond, SeccompFilter, SeccompRule, TargetArch,
-};
 use serde::{Deserialize, Serialize};
 
 /// A syscall filter, chosen per profile.
@@ -25,26 +30,22 @@ pub enum Preset {
     /// Blocks kernel attack surface ordinary apps never need, including
     /// creating nested user namespaces and mounting.
     Default,
-    /// `default`, and also blocks debugging other processes and unusual
-    /// socket families. Meant for command-line tools.
+    /// `default`, and also blocks debugging other processes, unusual socket
+    /// families and 32-bit programs. Meant for command-line tools.
     Strict,
     /// `default`, but allows nested sandboxes (user namespaces, mounts,
-    /// chroot), which web browsers build for themselves.
+    /// chroot), which web browsers and Steam build for themselves.
     #[serde(alias = "browser")]
     #[value(alias = "browser")]
     Nested,
 }
 
-/// Syscall number and the rules that must match for it to be denied; no
-/// rules means always.
-type Rules = Vec<(i64, Vec<SeccompRule>)>;
-
-/// The filters for a preset, ready to install in a child before it runs
-/// the app.
-pub struct Filter(Vec<BpfProgram>);
+/// The filter for a preset, ready to install in a child before it runs the
+/// app.
+pub struct Filter(Vec<libc::sock_filter>);
 
 impl Filter {
-    /// Builds the filters for `preset`. Returns `None` for `off` and on
+    /// Builds the filter for `preset`. Returns `None` for `off` and on
     /// architectures other than x86_64.
     pub fn new(preset: Preset) -> Result<Option<Filter>, String> {
         if preset == Preset::Off {
@@ -52,13 +53,7 @@ impl Filter {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let programs = x86_64::rules(preset)
-                .into_iter()
-                .filter(|(_, rules)| !rules.is_empty())
-                .map(|(errno, rules)| compile(rules, errno))
-                .collect::<Result<_, _>>()
-                .map_err(|err| format!("building the seccomp filter: {err}"))?;
-            Ok(Some(Filter(programs)))
+            x86_64::program(preset).map(|p| Some(Filter(p)))
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -67,146 +62,687 @@ impl Filter {
         }
     }
 
-    /// Installs the filters on the calling thread (and sets no_new_privs).
+    /// Sets no_new_privs and installs the filter on the calling thread.
+    /// Allocates nothing, so it is safe to call between fork and exec.
     pub fn install(&self) -> io::Result<()> {
-        for program in &self.0 {
-            seccompiler::apply_filter(program).map_err(io::Error::other)?;
+        let prog = libc::sock_fprog {
+            len: self.0.len() as u16,
+            filter: self.0.as_ptr().cast_mut(),
+        };
+        // SAFETY: `prog` points at a valid program that outlives the calls;
+        // the kernel copies it.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let flags: libc::c_ulong = 0;
+            if libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                flags,
+                &prog,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
 }
 
-fn compile(rules: Rules, errno: u32) -> Result<BpfProgram, seccompiler::BackendError> {
-    let filter = SeccompFilter::new(
-        rules.into_iter().collect::<BTreeMap<_, _>>(),
-        SeccompAction::Allow,
-        SeccompAction::Errno(errno),
-        TargetArch::x86_64,
-    )?;
-    filter.try_into()
+// Classic BPF opcodes (linux/bpf_common.h): class | size | mode, and so on.
+const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+const BPF_ALU_AND_K: u16 = 0x04 | 0x50;
+const BPF_JMP_JA: u16 = 0x05;
+const BPF_JMP_JEQ_K: u16 = 0x05 | 0x10;
+const BPF_JMP_JGT_K: u16 = 0x05 | 0x20;
+const BPF_JMP_JGE_K: u16 = 0x05 | 0x30;
+const BPF_RET_K: u16 = 0x06;
+
+// Offsets into `struct seccomp_data`.
+const OFF_NR: u32 = 0;
+const OFF_ARCH: u32 = 4;
+const fn off_arg_low(arg: u8) -> u32 {
+    16 + 8 * arg as u32 // little-endian: the low half comes first
 }
 
-/// A rule matching when 32-bit argument `arg` compares to `value`.
-fn when(arg: u8, op: Op, value: u64) -> SeccompRule {
-    let condition = Cond::new(arg, Len::Dword, op, value).expect("valid condition");
-    SeccompRule::new(vec![condition]).expect("valid rule")
+const RET_ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+const RET_KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
+const fn ret_errno(errno: i32) -> u32 {
+    libc::SECCOMP_RET_ERRNO | (errno as u32 & 0xffff)
+}
+
+/// A comparison against the low 32 bits of a system call argument. Every
+/// argument compared here is an `int`, so the high half doesn't matter.
+#[derive(Clone, Copy, Debug)]
+enum Cmp {
+    Eq(u32),
+    Ne(u32),
+    /// `arg & mask == value`
+    Masked(u32, u32),
+}
+
+/// Deny `name` with `errno` when every condition holds (always, if there
+/// are none). Names are looked up in each ABI's table.
+#[derive(Clone, Debug)]
+struct Rule {
+    name: &'static str,
+    when: Vec<(u8, Cmp)>,
+    errno: i32,
+}
+
+fn always(errno: i32, names: &[&'static str]) -> impl Iterator<Item = Rule> {
+    names.iter().map(move |&name| Rule {
+        name,
+        when: Vec::new(),
+        errno,
+    })
+}
+
+fn when(errno: i32, name: &'static str, when: Vec<(u8, Cmp)>) -> Rule {
+    Rule { name, when, errno }
+}
+
+/// The rules of a preset, independent of the ABI.
+fn rules(preset: Preset) -> Vec<Rule> {
+    use libc::{EAFNOSUPPORT, ENOSYS, EPERM};
+    let nesting = preset != Preset::Nested;
+    let strict = preset == Preset::Strict;
+
+    // Privileged anyway, or a frequent source of exploitable bugs.
+    let mut out: Vec<Rule> = always(
+        EPERM,
+        &[
+            "acct",
+            "add_key",
+            "bpf",
+            "clock_settime",
+            "clock_settime64",
+            "delete_module",
+            "finit_module",
+            "init_module",
+            "ioperm",
+            "iopl",
+            "kexec_file_load",
+            "kexec_load",
+            "keyctl",
+            "lookup_dcookie",
+            "nfsservctl",
+            "open_by_handle_at",
+            "perf_event_open",
+            "quotactl",
+            "quotactl_fd",
+            "reboot",
+            "request_key",
+            "settimeofday",
+            "stime",
+            "swapoff",
+            "swapon",
+            "syslog",
+            "userfaultfd",
+            "uselib",
+            "vhangup",
+        ],
+    )
+    .collect();
+
+    // Pushing input into the terminal would let the app type commands into
+    // the shell that started it.
+    const TIOCSTI: u32 = 0x5412;
+    const TIOCLINUX: u32 = 0x541c;
+    out.push(when(EPERM, "ioctl", vec![(1, Cmp::Eq(TIOCSTI))]));
+    out.push(when(EPERM, "ioctl", vec![(1, Cmp::Eq(TIOCLINUX))]));
+
+    // Callers fall back to ordinary I/O on ENOSYS.
+    out.extend(always(
+        ENOSYS,
+        &["io_uring_setup", "io_uring_enter", "io_uring_register"],
+    ));
+
+    if nesting {
+        let newuser = libc::CLONE_NEWUSER as u32;
+        out.push(when(
+            EPERM,
+            "clone",
+            vec![(0, Cmp::Masked(newuser, newuser))],
+        ));
+        out.push(when(
+            EPERM,
+            "unshare",
+            vec![(0, Cmp::Masked(newuser, newuser))],
+        ));
+        out.extend(always(
+            EPERM,
+            &[
+                "setns",
+                "chroot",
+                "fchroot",
+                "pivot_root",
+                "mount",
+                "umount",
+                "umount2",
+                "open_tree",
+                "open_tree_attr",
+                "move_mount",
+                "fsopen",
+                "fsconfig",
+                "fsmount",
+                "fspick",
+                "mount_setattr",
+            ],
+        ));
+        // clone3 passes its flags in memory, where the filter can't see
+        // them. On ENOSYS, libc falls back to clone, checked above.
+        out.extend(always(ENOSYS, &["clone3"]));
+    }
+
+    if strict {
+        out.extend(always(
+            EPERM,
+            &["ptrace", "process_vm_readv", "process_vm_writev"],
+        ));
+        let allowed = [
+            libc::AF_UNIX,
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_NETLINK,
+        ];
+        let other_family = allowed.iter().map(|&f| (0, Cmp::Ne(f as u32))).collect();
+        out.push(when(EAFNOSUPPORT, "socket", other_family));
+    }
+    out
+}
+
+/// One instruction, with jumps to labels that `assemble` resolves.
+#[derive(Clone, Copy, Debug)]
+enum Ins {
+    Stmt(u16, u32),
+    /// Conditional jump: `code k`, to `yes` if true and `no` if false.
+    Jump(u16, u32, Label, Label),
+    Goto(Label),
+    Mark(Label),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Label(usize);
+
+#[derive(Default)]
+struct Asm {
+    code: Vec<Ins>,
+    labels: usize,
+}
+
+impl Asm {
+    fn label(&mut self) -> Label {
+        self.labels += 1;
+        Label(self.labels)
+    }
+    fn load(&mut self, offset: u32) {
+        self.code.push(Ins::Stmt(BPF_LD_W_ABS, offset));
+    }
+    fn ret(&mut self, value: u32) {
+        self.code.push(Ins::Stmt(BPF_RET_K, value));
+    }
+    /// A conditional jump; `None` means the next instruction.
+    fn jump(&mut self, code: u16, k: u32, yes: Option<Label>, no: Option<Label>) {
+        let next = self.label();
+        self.code
+            .push(Ins::Jump(code, k, yes.unwrap_or(next), no.unwrap_or(next)));
+        self.code.push(Ins::Mark(next));
+    }
+    /// A conditional jump that may go further than 255 instructions, by
+    /// way of an unconditional one.
+    fn jump_far(&mut self, code: u16, k: u32, yes: Label) {
+        let skip = self.label();
+        self.jump(code, k, None, Some(skip));
+        self.code.push(Ins::Goto(yes));
+        self.mark(skip);
+    }
+    fn mark(&mut self, label: Label) {
+        self.code.push(Ins::Mark(label));
+    }
+
+    fn assemble(self) -> Result<Vec<libc::sock_filter>, String> {
+        let mut at = vec![usize::MAX; self.labels + 1];
+        let mut pos = 0;
+        for ins in &self.code {
+            match ins {
+                Ins::Mark(Label(l)) => at[*l] = pos,
+                _ => pos += 1,
+            }
+        }
+        if pos > libc::BPF_MAXINSNS as usize {
+            return Err(format!("seccomp filter is too long ({pos} instructions)"));
+        }
+        let mut out = Vec::with_capacity(pos);
+        let offset = |from: usize, Label(l): Label| -> Result<usize, String> {
+            at[l]
+                .checked_sub(from + 1)
+                .ok_or_else(|| "seccomp filter jumps backwards".to_string())
+        };
+        for ins in self.code {
+            let here = out.len();
+            let (code, jt, jf, k) = match ins {
+                Ins::Mark(_) => continue,
+                Ins::Stmt(code, k) => (code, 0, 0, k),
+                Ins::Goto(to) => (BPF_JMP_JA, 0, 0, offset(here, to)? as u32),
+                Ins::Jump(code, k, yes, no) => {
+                    let short =
+                        |o: usize| u8::try_from(o).map_err(|_| "seccomp jump too far".to_string());
+                    (
+                        code,
+                        short(offset(here, yes)?)?,
+                        short(offset(here, no)?)?,
+                        k,
+                    )
+                }
+            };
+            out.push(libc::sock_filter { code, jt, jf, k });
+        }
+        Ok(out)
+    }
+}
+
+/// One system call ABI the filter handles.
+struct Abi {
+    audit_arch: u32,
+    /// Number of the newest call in `table`; anything above gets ENOSYS.
+    newest: u32,
+    table: &'static [(&'static str, u32)],
+}
+
+/// Emits the checks for `rules` on one ABI, ending in "allow".
+fn emit_rules(asm: &mut Asm, abi: &Abi, rules: &[Rule]) {
+    // group the rules by call, keeping their order
+    let mut calls: Vec<(u32, Vec<&Rule>)> = Vec::new();
+    for rule in rules {
+        let Some(&(_, nr)) = abi.table.iter().find(|(n, _)| *n == rule.name) else {
+            continue; // the call doesn't exist on this ABI
+        };
+        match calls.iter_mut().find(|(n, _)| *n == nr) {
+            Some((_, list)) => list.push(rule),
+            None => calls.push((nr, vec![rule])),
+        }
+    }
+
+    for (nr, rules) in calls {
+        let next_call = asm.label();
+        asm.load(OFF_NR); // conditions below overwrite the accumulator
+        asm.jump(BPF_JMP_JEQ_K, nr, None, Some(next_call));
+        for rule in rules {
+            let next_rule = asm.label();
+            for &(arg, cmp) in &rule.when {
+                asm.load(off_arg_low(arg));
+                match cmp {
+                    Cmp::Eq(v) => asm.jump(BPF_JMP_JEQ_K, v, None, Some(next_rule)),
+                    Cmp::Ne(v) => asm.jump(BPF_JMP_JEQ_K, v, Some(next_rule), None),
+                    Cmp::Masked(mask, v) => {
+                        asm.code.push(Ins::Stmt(BPF_ALU_AND_K, mask));
+                        asm.jump(BPF_JMP_JEQ_K, v, None, Some(next_rule));
+                    }
+                }
+            }
+            asm.ret(ret_errno(rule.errno));
+            asm.mark(next_rule);
+        }
+        asm.ret(RET_ALLOW);
+        asm.mark(next_call);
+    }
+    asm.ret(RET_ALLOW);
+}
+
+/// Builds the program for `abis`; the first is the native one, the only
+/// one checked for x32 numbers. ABIs marked `false` are killed.
+fn build(preset: Preset, abis: &[(&Abi, bool)]) -> Result<Vec<libc::sock_filter>, String> {
+    const X32_BIT: u32 = 0x4000_0000;
+    let rules = rules(preset);
+    let mut asm = Asm::default();
+    let enosys = asm.label();
+    let sections: Vec<Label> = abis.iter().map(|_| asm.label()).collect();
+
+    asm.load(OFF_ARCH);
+    for ((abi, _), &section) in abis.iter().zip(&sections) {
+        asm.jump_far(BPF_JMP_JEQ_K, abi.audit_arch, section);
+    }
+    asm.ret(RET_KILL);
+
+    for (i, ((abi, filtered), &section)) in abis.iter().zip(&sections).enumerate() {
+        asm.mark(section);
+        if !filtered {
+            asm.ret(RET_KILL);
+            continue;
+        }
+        asm.load(OFF_NR);
+        if i == 0 {
+            asm.jump_far(BPF_JMP_JGE_K, X32_BIT, enosys);
+        }
+        asm.jump_far(BPF_JMP_JGT_K, abi.newest, enosys);
+        emit_rules(&mut asm, abi, &rules);
+    }
+
+    asm.mark(enosys);
+    asm.ret(ret_errno(libc::ENOSYS));
+    asm.assemble()
 }
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
     use super::*;
-    use libc::*;
 
-    const TIOCSTI: u64 = 0x5412;
-    const TIOCLINUX: u64 = 0x541c;
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
-    fn always(calls: &[c_long]) -> Rules {
-        calls.iter().map(|&nr| (nr, Vec::new())).collect()
+    pub fn program(preset: Preset) -> Result<Vec<libc::sock_filter>, String> {
+        let i386_allowed = preset != Preset::Strict;
+        build(preset, &[(&X86_64, true), (&I386, i386_allowed)])
+            .map_err(|err| format!("building the seccomp filter: {err}"))
     }
 
-    /// The rules of a preset, grouped by the error code denied calls get.
-    pub fn rules(preset: Preset) -> Vec<(u32, Rules)> {
-        let nesting = preset != Preset::Nested;
-        let strict = preset == Preset::Strict;
+    /// From arch/x86/entry/syscalls/syscall_64.tbl.
+    pub(super) static X86_64: Abi = Abi {
+        audit_arch: AUDIT_ARCH_X86_64,
+        newest: 472,
+        table: &[
+            ("acct", 163),
+            ("add_key", 248),
+            ("bpf", 321),
+            ("chroot", 161),
+            ("clock_settime", 227),
+            ("clone", 56),
+            ("clone3", 435),
+            ("delete_module", 176),
+            ("fchroot", 472),
+            ("finit_module", 313),
+            ("fsconfig", 431),
+            ("fsmount", 432),
+            ("fsopen", 430),
+            ("fspick", 433),
+            ("init_module", 175),
+            ("io_uring_enter", 426),
+            ("io_uring_register", 427),
+            ("io_uring_setup", 425),
+            ("ioctl", 16),
+            ("ioperm", 173),
+            ("iopl", 172),
+            ("kexec_file_load", 320),
+            ("kexec_load", 246),
+            ("keyctl", 250),
+            ("lookup_dcookie", 212),
+            ("mount", 165),
+            ("mount_setattr", 442),
+            ("move_mount", 429),
+            ("nfsservctl", 180),
+            ("open_by_handle_at", 304),
+            ("open_tree", 428),
+            ("open_tree_attr", 467),
+            ("perf_event_open", 298),
+            ("pivot_root", 155),
+            ("process_vm_readv", 310),
+            ("process_vm_writev", 311),
+            ("ptrace", 101),
+            ("quotactl", 179),
+            ("quotactl_fd", 443),
+            ("reboot", 169),
+            ("request_key", 249),
+            ("setns", 308),
+            ("settimeofday", 164),
+            ("socket", 41),
+            ("swapoff", 168),
+            ("swapon", 167),
+            ("syslog", 103),
+            ("umount2", 166),
+            ("unshare", 272),
+            ("uselib", 134),
+            ("userfaultfd", 323),
+            ("vhangup", 153),
+        ],
+    };
 
-        // Privileged anyway, or a frequent source of exploitable bugs.
-        let mut eperm = always(&[
-            SYS_acct,
-            SYS_add_key,
-            SYS_bpf,
-            SYS_clock_settime,
-            SYS_delete_module,
-            SYS_finit_module,
-            SYS_init_module,
-            SYS_ioperm,
-            SYS_iopl,
-            SYS_kexec_file_load,
-            SYS_kexec_load,
-            SYS_keyctl,
-            SYS_lookup_dcookie,
-            SYS_nfsservctl,
-            SYS_open_by_handle_at,
-            SYS_perf_event_open,
-            SYS_quotactl,
-            SYS_quotactl_fd,
-            SYS_reboot,
-            SYS_request_key,
-            SYS_settimeofday,
-            SYS_swapoff,
-            SYS_swapon,
-            SYS_syslog,
-            SYS_userfaultfd,
-            SYS_uselib,
-            SYS_vhangup,
-        ]);
-        // Pushing input into the terminal would let the app type commands
-        // into the shell that started it.
-        eperm.push((
-            SYS_ioctl,
-            vec![when(1, Op::Eq, TIOCSTI), when(1, Op::Eq, TIOCLINUX)],
-        ));
-
-        // Callers fall back to ordinary I/O on ENOSYS.
-        let mut enosys = always(&[
-            SYS_io_uring_setup,
-            SYS_io_uring_enter,
-            SYS_io_uring_register,
-        ]);
-
-        if nesting {
-            let newuser = CLONE_NEWUSER as u64;
-            eperm.push((SYS_clone, vec![when(0, Op::MaskedEq(newuser), newuser)]));
-            eperm.push((SYS_unshare, vec![when(0, Op::MaskedEq(newuser), newuser)]));
-            eperm.extend(always(&[
-                SYS_setns,
-                SYS_chroot,
-                SYS_pivot_root,
-                SYS_mount,
-                SYS_umount2,
-                SYS_open_tree,
-                SYS_move_mount,
-                SYS_fsopen,
-                SYS_fsconfig,
-                SYS_fsmount,
-                SYS_fspick,
-                SYS_mount_setattr,
-            ]));
-            // clone3 passes its flags in memory, where the filter can't
-            // see them. On ENOSYS, libc falls back to clone, checked above.
-            enosys.extend(always(&[SYS_clone3]));
-        }
-
-        let mut eafnosupport = Rules::new();
-        if strict {
-            eperm.extend(always(&[
-                SYS_ptrace,
-                SYS_process_vm_readv,
-                SYS_process_vm_writev,
-            ]));
-            let allowed = [AF_UNIX, AF_INET, AF_INET6, AF_NETLINK];
-            let conditions = allowed
-                .iter()
-                .map(|&family| {
-                    Cond::new(0, Len::Dword, Op::Ne, family as u64).expect("valid condition")
-                })
-                .collect();
-            eafnosupport.push((
-                SYS_socket,
-                vec![SeccompRule::new(conditions).expect("valid rule")],
-            ));
-        }
-
-        vec![
-            (EPERM as u32, eperm),
-            (ENOSYS as u32, enosys),
-            (EAFNOSUPPORT as u32, eafnosupport),
-        ]
-    }
+    /// From arch/x86/entry/syscalls/syscall_32.tbl.
+    pub(super) static I386: Abi = Abi {
+        audit_arch: AUDIT_ARCH_I386,
+        newest: 472,
+        table: &[
+            ("acct", 51),
+            ("add_key", 286),
+            ("bpf", 357),
+            ("chroot", 61),
+            ("clock_settime", 264),
+            ("clock_settime64", 404),
+            ("clone", 120),
+            ("clone3", 435),
+            ("delete_module", 129),
+            ("fchroot", 472),
+            ("finit_module", 350),
+            ("fsconfig", 431),
+            ("fsmount", 432),
+            ("fsopen", 430),
+            ("fspick", 433),
+            ("init_module", 128),
+            ("io_uring_enter", 426),
+            ("io_uring_register", 427),
+            ("io_uring_setup", 425),
+            ("ioctl", 54),
+            ("ioperm", 101),
+            ("iopl", 110),
+            ("kexec_load", 283),
+            ("keyctl", 288),
+            ("lookup_dcookie", 253),
+            ("mount", 21),
+            ("mount_setattr", 442),
+            ("move_mount", 429),
+            ("nfsservctl", 169),
+            ("open_by_handle_at", 342),
+            ("open_tree", 428),
+            ("open_tree_attr", 467),
+            ("perf_event_open", 336),
+            ("pivot_root", 217),
+            ("process_vm_readv", 347),
+            ("process_vm_writev", 348),
+            ("ptrace", 26),
+            ("quotactl", 131),
+            ("quotactl_fd", 443),
+            ("reboot", 88),
+            ("request_key", 287),
+            ("setns", 346),
+            ("settimeofday", 79),
+            ("socket", 359),
+            ("stime", 25),
+            ("swapoff", 115),
+            ("swapon", 87),
+            ("syslog", 103),
+            ("umount", 22),
+            ("umount2", 52),
+            ("unshare", 310),
+            ("uselib", 86),
+            ("userfaultfd", 374),
+            ("vhangup", 111),
+        ],
+    };
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
+    use super::x86_64::{I386, X86_64};
     use super::*;
+
+    const ARCH_X86_64: u32 = 0xc000_003e;
+    const ARCH_I386: u32 = 0x4000_0003;
+
+    /// Runs `prog` the way the kernel would, on made-up seccomp data.
+    fn eval(prog: &[libc::sock_filter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
+        let mut data = Vec::new();
+        data.extend(nr.to_le_bytes());
+        data.extend(arch.to_le_bytes());
+        data.extend(0u64.to_le_bytes()); // instruction pointer
+        for arg in args {
+            data.extend(arg.to_le_bytes());
+        }
+        let (mut pc, mut acc) = (0usize, 0u32);
+        loop {
+            let ins = prog[pc];
+            pc += 1;
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    let k = ins.k as usize;
+                    acc = u32::from_le_bytes(data[k..k + 4].try_into().unwrap());
+                }
+                BPF_ALU_AND_K => acc &= ins.k,
+                BPF_JMP_JA => pc += ins.k as usize,
+                BPF_JMP_JEQ_K | BPF_JMP_JGT_K | BPF_JMP_JGE_K => {
+                    let taken = match ins.code {
+                        BPF_JMP_JEQ_K => acc == ins.k,
+                        BPF_JMP_JGT_K => acc > ins.k,
+                        _ => acc >= ins.k,
+                    };
+                    pc += if taken { ins.jt } else { ins.jf } as usize;
+                }
+                BPF_RET_K => return ins.k,
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+    }
+
+    fn program(preset: Preset) -> Vec<libc::sock_filter> {
+        Filter::new(preset).unwrap().unwrap().0
+    }
+
+    const ALL: [Preset; 3] = [Preset::Default, Preset::Strict, Preset::Nested];
+    const EPERM: u32 = ret_errno(libc::EPERM);
+    const ENOSYS: u32 = ret_errno(libc::ENOSYS);
+
+    #[test]
+    fn every_rule_names_a_known_call() {
+        for preset in [Preset::Strict, Preset::Nested] {
+            for rule in rules(preset) {
+                let known = |abi: &Abi| abi.table.iter().any(|(n, _)| *n == rule.name);
+                assert!(known(&X86_64) || known(&I386), "unknown call {}", rule.name);
+            }
+        }
+    }
+
+    #[test]
+    fn tables_match_kernel_headers() {
+        for (abi, header) in [(&X86_64, "asm/unistd_64.h"), (&I386, "asm/unistd_32.h")] {
+            let text = ["/usr/include/", "/usr/include/x86_64-linux-gnu/"]
+                .iter()
+                .find_map(|dir| std::fs::read_to_string(format!("{dir}{header}")).ok());
+            let Some(text) = text else {
+                eprintln!("skipping: {header} not installed");
+                continue;
+            };
+            for (name, nr) in abi.table {
+                let define = format!("#define __NR_{name} {nr}");
+                // headers older than the call don't list it
+                let listed = text.contains(&format!("#define __NR_{name} "));
+                assert!(
+                    !listed || text.lines().any(|l| l.trim() == define),
+                    "{header}: {name} is not {nr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn x32_numbers_get_enosys() {
+        for preset in ALL {
+            let prog = program(preset);
+            let keyctl_x32 = 250 | 0x4000_0000;
+            assert_eq!(eval(&prog, ARCH_X86_64, keyctl_x32, [0; 6]), ENOSYS);
+            assert_eq!(eval(&prog, ARCH_X86_64, 0x4000_0000, [0; 6]), ENOSYS);
+            assert_eq!(eval(&prog, ARCH_X86_64, u32::MAX, [0; 6]), ENOSYS);
+        }
+    }
+
+    #[test]
+    fn calls_newer_than_the_filter_get_enosys() {
+        for preset in ALL {
+            let prog = program(preset);
+            assert_eq!(eval(&prog, ARCH_X86_64, 473, [0; 6]), ENOSYS);
+            assert_eq!(eval(&prog, ARCH_X86_64, 471, [0; 6]), RET_ALLOW);
+        }
+        for preset in [Preset::Default, Preset::Nested] {
+            assert_eq!(eval(&program(preset), ARCH_I386, 473, [0; 6]), ENOSYS);
+        }
+        // the newest one is known and still filtered
+        assert_eq!(
+            eval(&program(Preset::Default), ARCH_X86_64, 472, [0; 6]),
+            EPERM
+        );
+        assert_eq!(
+            eval(&program(Preset::Nested), ARCH_X86_64, 472, [0; 6]),
+            RET_ALLOW
+        );
+    }
+
+    #[test]
+    fn i386_gets_the_same_rules() {
+        for preset in [Preset::Default, Preset::Nested] {
+            let prog = program(preset);
+            assert_eq!(eval(&prog, ARCH_I386, 288, [0; 6]), EPERM, "keyctl");
+            assert_eq!(
+                eval(&prog, ARCH_I386, 54, [0, 0x5412, 0, 0, 0, 0]),
+                EPERM,
+                "TIOCSTI"
+            );
+            assert_eq!(
+                eval(&prog, ARCH_I386, 54, [0, 0x5401, 0, 0, 0, 0]),
+                RET_ALLOW,
+                "TCGETS"
+            );
+            assert_eq!(eval(&prog, ARCH_I386, 20, [0; 6]), RET_ALLOW, "getpid");
+        }
+        let newuser = libc::CLONE_NEWUSER as u64;
+        let default = program(Preset::Default);
+        assert_eq!(
+            eval(&default, ARCH_I386, 310, [newuser, 0, 0, 0, 0, 0]),
+            EPERM
+        );
+        assert_eq!(eval(&default, ARCH_I386, 21, [0; 6]), EPERM, "mount");
+        assert_eq!(eval(&default, ARCH_I386, 22, [0; 6]), EPERM, "umount");
+        assert_eq!(
+            eval(&program(Preset::Nested), ARCH_I386, 21, [0; 6]),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval(&program(Preset::Strict), ARCH_I386, 20, [0; 6]),
+            RET_KILL
+        );
+    }
+
+    #[test]
+    fn other_architectures_are_killed() {
+        let aarch64 = 0xc000_00b7;
+        assert_eq!(
+            eval(&program(Preset::Default), aarch64, 172, [0; 6]),
+            RET_KILL
+        );
+    }
+
+    #[test]
+    fn arguments_compare_low_half_only() {
+        let prog = program(Preset::Default);
+        let tiocsti_high_bits = 0xffff_ffff_0000_5412;
+        assert_eq!(
+            eval(&prog, ARCH_X86_64, 16, [0, tiocsti_high_bits, 0, 0, 0, 0]),
+            EPERM
+        );
+        let strict = program(Preset::Strict);
+        let unix_high_bits = 0x1_0000_0000 | libc::AF_UNIX as u64;
+        assert_eq!(
+            eval(&strict, ARCH_X86_64, 41, [unix_high_bits, 0, 0, 0, 0, 0]),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval(
+                &strict,
+                ARCH_X86_64,
+                41,
+                [libc::AF_PACKET as u64, 0, 0, 0, 0, 0]
+            ),
+            ret_errno(libc::EAFNOSUPPORT)
+        );
+    }
 
     /// Installs the filter in a forked child, makes one system call there
     /// and returns its errno (0 for success).
@@ -242,13 +778,37 @@ mod tests {
         move || unsafe { libc::syscall(nr, args[0], args[1], args[2]) }
     }
 
-    const ALL: [Preset; 3] = [Preset::Default, Preset::Strict, Preset::Nested];
+    /// A 32-bit system call through `int 0x80`, which the kernel runs on
+    /// the i386 table. Returns the raw result (-errno on failure).
+    fn int80(nr: u32, a: u32, b: u32, c: u32) -> libc::c_long {
+        let ret: i32;
+        // SAFETY: the calls tested take integers only. ebx is reserved by
+        // LLVM, so the first argument goes through a scratch register.
+        unsafe {
+            std::arch::asm!(
+                "xchg {a:e}, ebx",
+                "int 0x80",
+                "xchg {a:e}, ebx",
+                a = inout(reg) a => _,
+                inlateout("eax") nr as i32 => ret,
+                in("ecx") b,
+                in("edx") c,
+            );
+        }
+        if ret < 0 {
+            // SAFETY: setting errno for errno_with
+            unsafe { *libc::__errno_location() = -ret };
+            -1
+        } else {
+            ret.into()
+        }
+    }
 
     #[test]
     fn every_preset_builds() {
         assert!(Filter::new(Preset::Off).unwrap().is_none());
         for preset in ALL {
-            assert!(!Filter::new(preset).unwrap().unwrap().0.is_empty());
+            assert!(!program(preset).is_empty());
         }
     }
 
@@ -284,12 +844,35 @@ mod tests {
                 errno_with(preset, sys(libc::SYS_ioctl, [-1, 0x541c, 0])),
                 libc::EPERM
             );
+            // the same call through the x32 numbering
+            let keyctl_x32 = libc::SYS_keyctl | 0x4000_0000;
+            assert_eq!(errno_with(preset, sys(keyctl_x32, [0; 3])), libc::ENOSYS);
         }
         // without a filter the kernel answers
         assert_eq!(
             errno_with(Preset::Off, sys(libc::SYS_ioctl, [-1, 0x5412, 0])),
             libc::EBADF
         );
+    }
+
+    #[test]
+    fn i386_calls_are_filtered_by_the_kernel_too() {
+        // kernels without 32-bit support answer ENOSYS (or kill the child)
+        if errno_with(Preset::Off, || int80(20, 0, 0, 0)) != 0 {
+            eprintln!("skipping: no 32-bit system calls on this kernel");
+            return;
+        }
+        for preset in [Preset::Default, Preset::Nested] {
+            assert_eq!(errno_with(preset, || int80(20, 0, 0, 0)), 0, "getpid");
+            assert_eq!(
+                errno_with(preset, || int80(288, 0, 0, 0)),
+                libc::EPERM,
+                "keyctl"
+            );
+            let tiocsti = || int80(54, u32::MAX, 0x5412, 0);
+            assert_eq!(errno_with(preset, tiocsti), libc::EPERM);
+            assert_eq!(errno_with(Preset::Off, tiocsti), libc::EBADF);
+        }
     }
 
     #[test]
@@ -312,6 +895,7 @@ mod tests {
                 errno_with(preset, sys(libc::SYS_mount, [0; 3])),
                 libc::EPERM
             );
+            assert_eq!(errno_with(preset, sys(472, [0; 3])), libc::EPERM, "fchroot");
         }
         // nested lets them through to the kernel, which rejects the bad arguments
         assert_eq!(
