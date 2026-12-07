@@ -4,7 +4,6 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-
 use crate::profile::{Library, Resolved};
 use crate::xdg;
 
@@ -15,7 +14,9 @@ const SUFFIX: &str = " (sandboxed)";
 fn runnable(reference: &str) -> Result<Resolved, String> {
     let resolved = Library::new().resolve(reference)?;
     if resolved.is_abstract {
-        return Err(format!("'{reference}' is a template and can't be launched by itself"));
+        return Err(format!(
+            "'{reference}' is a template and can't be launched by itself"
+        ));
     }
     if resolved.profile.command.is_none() {
         return Err(format!("profile '{reference}' has no command"));
@@ -45,7 +46,10 @@ fn written_by_tupper(path: &Path) -> bool {
 
 fn check_target(path: &Path) -> Result<(), String> {
     if path.exists() && !written_by_tupper(path) {
-        return Err(format!("{} exists and was not written by tupper; move it away first", path.display()));
+        return Err(format!(
+            "{} exists and was not written by tupper; move it away first",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -96,17 +100,32 @@ pub fn install_desktop(reference: &str, replace: bool, remove: bool) -> Result<i
     let resolved = runnable(reference)?;
     let source = find_source(&resolved.profile.desktop.source);
     let exe = tupper_exe()?;
-    let ctx = Launcher { reference, resolved: &resolved, exe: &exe };
+    let ctx = Launcher {
+        reference,
+        resolved: &resolved,
+        exe: &exe,
+    };
 
     let (target, text) = match &source {
         Some((id, path)) => {
             let original = fs::read_to_string(path)
                 .map_err(|err| format!("reading {}: {err}", path.display()))?;
-            let target = if replace { apps.join(id) } else { apps.join(launcher_name(reference)) };
-            (target, ctx.rewrite(&original).map_err(|err| format!("{}: {err}", path.display()))?)
+            let target = if replace {
+                apps.join(id)
+            } else {
+                apps.join(launcher_name(reference))
+            };
+            (
+                target,
+                ctx.rewrite(&original)
+                    .map_err(|err| format!("{}: {err}", path.display()))?,
+            )
         }
         None if replace => {
-            return Err(format!("--replace needs the app's own desktop file, but none of [{}] was found", sources.join(", ")));
+            return Err(format!(
+                "--replace needs the app's own desktop file, but none of [{}] was found",
+                sources.join(", ")
+            ));
         }
         None => (apps.join(launcher_name(reference)), ctx.minimal()),
     };
@@ -167,8 +186,15 @@ impl Launcher<'_> {
 
     fn minimal(&self) -> String {
         let p = &self.resolved.profile;
-        let name = p.desktop.name.clone().unwrap_or_else(|| format!("{}{SUFFIX}", self.reference));
-        let mut text = format!("[Desktop Entry]\nType=Application\nName={}\n", escape_value(&name));
+        let name = p
+            .desktop
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}{SUFFIX}", self.reference));
+        let mut text = format!(
+            "[Desktop Entry]\nType=Application\nName={}\n",
+            escape_value(&name)
+        );
         if let Some(comment) = p.desktop.comment.as_ref().or(p.description.as_ref()) {
             text += &format!("Comment={}\n", escape_value(comment));
         }
@@ -214,7 +240,12 @@ impl Launcher<'_> {
 
         // actions that run the same program carry over; others are dropped
         let mut actions: Vec<(String, Vec<String>)> = Vec::new();
-        for id in main.get("Actions").unwrap_or("").split(';').filter(|a| !a.is_empty()) {
+        for id in main
+            .get("Actions")
+            .unwrap_or("")
+            .split(';')
+            .filter(|a| !a.is_empty())
+        {
             let header = format!("Desktop Action {id}");
             let args = sections
                 .iter()
@@ -253,21 +284,29 @@ impl Launcher<'_> {
                 let new_line = if is_main {
                     match base_key {
                         "Exec" => Some(format!("Exec={}", self.exec(&main_args))),
-                        "TryExec" => Some(format!("TryExec={}", escape_value(&self.exe.to_string_lossy()))),
+                        "TryExec" => Some(format!(
+                            "TryExec={}",
+                            escape_value(&self.exe.to_string_lossy())
+                        )),
                         // D-Bus activation would start the app unsandboxed
                         "DBusActivatable" | "Implements" | MARKER => None,
                         "Name" => match &desktop.name {
-                            Some(name) if key == "Name" => Some(format!("Name={}", escape_value(name))),
+                            Some(name) if key == "Name" => {
+                                Some(format!("Name={}", escape_value(name)))
+                            }
                             Some(_) => None,
                             None => Some(format!("{key}={value}{SUFFIX}")),
                         },
-                        "Icon" if key == "Icon" && desktop.icon.is_some() => {
-                            Some(format!("Icon={}", escape_value(desktop.icon.as_deref().unwrap_or_default())))
-                        }
-                        "Comment" if key == "Comment" && desktop.comment.is_some() => Some(format!(
-                            "Comment={}",
-                            escape_value(desktop.comment.as_deref().unwrap_or_default())
+                        "Icon" if key == "Icon" && desktop.icon.is_some() => Some(format!(
+                            "Icon={}",
+                            escape_value(desktop.icon.as_deref().unwrap_or_default())
                         )),
+                        "Comment" if key == "Comment" && desktop.comment.is_some() => {
+                            Some(format!(
+                                "Comment={}",
+                                escape_value(desktop.comment.as_deref().unwrap_or_default())
+                            ))
+                        }
                         "Actions" => {
                             let ids: Vec<&str> = actions.iter().map(|(a, _)| a.as_str()).collect();
                             (!ids.is_empty()).then(|| format!("Actions={};", ids.join(";")))
@@ -315,11 +354,17 @@ impl Section {
 }
 
 fn parse_sections(text: &str) -> Vec<Section> {
-    let mut sections = vec![Section { header: None, lines: Vec::new() }];
+    let mut sections = vec![Section {
+        header: None,
+        lines: Vec::new(),
+    }];
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(header) = trimmed.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-            sections.push(Section { header: Some(header.to_owned()), lines: Vec::new() });
+            sections.push(Section {
+                header: Some(header.to_owned()),
+                lines: Vec::new(),
+            });
         } else if let Some(section) = sections.last_mut() {
             section.lines.push(line.to_owned());
         }
@@ -435,18 +480,30 @@ fn quote_exec_arg(arg: &str) -> String {
     out
 }
 
-pub fn shim(reference: &str, name: Option<&str>, dir: Option<&Path>, remove: bool) -> Result<i32, String> {
+pub fn shim(
+    reference: &str,
+    name: Option<&str>,
+    dir: Option<&Path>,
+    remove: bool,
+) -> Result<i32, String> {
     let dir = match dir {
         Some(dir) => dir.to_path_buf(),
         None => xdg::home()?.join(".local/bin"),
     };
-    let resolved = if remove { None } else { Some(runnable(reference)?) };
+    let resolved = if remove {
+        None
+    } else {
+        Some(runnable(reference)?)
+    };
     let name = match (name, &resolved) {
         (Some(name), _) => name.to_owned(),
         (None, Some(r)) => basename(&r.profile.command.as_ref().expect("checked")[0]).to_owned(),
         (None, None) => {
             let r = Library::new().resolve(reference)?;
-            let command = r.profile.command.ok_or_else(|| format!("profile '{reference}' has no command"))?;
+            let command = r
+                .profile
+                .command
+                .ok_or_else(|| format!("profile '{reference}' has no command"))?;
             basename(&command[0]).to_owned()
         }
     };
@@ -457,7 +514,10 @@ pub fn shim(reference: &str, name: Option<&str>, dir: Option<&Path>, remove: boo
 
     if remove {
         if !is_ours(&path, reference) {
-            return Err(format!("{} is not a tupper shim for '{reference}'", path.display()));
+            return Err(format!(
+                "{} is not a tupper shim for '{reference}'",
+                path.display()
+            ));
         }
         fs::remove_file(&path).map_err(|err| format!("removing {}: {err}", path.display()))?;
         println!("removed {}", path.display());
@@ -487,7 +547,9 @@ fn shim_script(exe: &Path, reference: &str, name: &str) -> String {
              exit 126\n\
          fi\n\
          exec {exe} run {reference_q} -- \"$@\"\n",
-        msg = shell_quote(&format!("{name}: tupper shim called inside a sandbox; not nesting")),
+        msg = shell_quote(&format!(
+            "{name}: tupper shim called inside a sandbox; not nesting"
+        )),
         exe = shell_quote(&exe.to_string_lossy()),
         reference_q = shell_quote(reference),
     )
@@ -557,12 +619,21 @@ Exec=other-tool --profile-manager
     fn rewrites_desktop_file() {
         let r = resolved(&["firefox"]);
         let exe = Path::new("/opt/my tools/tupper");
-        let ctx = Launcher { reference: "firefox", resolved: &r, exe };
+        let ctx = Launcher {
+            reference: "firefox",
+            resolved: &r,
+            exe,
+        };
         let out = ctx.rewrite(FIREFOX).unwrap();
         let exe_q = "\"/opt/my tools/tupper\"";
-        assert!(out.contains(&format!("\nExec={exe_q} run firefox -- %u\n")), "{out}");
+        assert!(
+            out.contains(&format!("\nExec={exe_q} run firefox -- %u\n")),
+            "{out}"
+        );
         assert!(out.contains(&format!("Exec={exe_q} run firefox -- --new-window %u\n")));
-        assert!(out.contains(&format!("Exec={exe_q} run firefox -- --private-window %u\n")));
+        assert!(out.contains(&format!(
+            "Exec={exe_q} run firefox -- --private-window %u\n"
+        )));
         assert!(!out.contains("profile-manager"));
         assert!(out.contains("Actions=new-window;new-private-window;\n"));
         assert!(out.contains("Name=Firefox (sandboxed)\n"));
@@ -570,7 +641,10 @@ Exec=other-tool --profile-manager
         assert!(out.contains("Name=New Window\n"), "action names stay");
         assert!(!out.contains("DBusActivatable"));
         assert!(out.contains("MimeType=text/html;x-scheme-handler/http;\n"));
-        assert!(out.contains("TryExec=/opt/my tools/tupper\n"), "TryExec is a plain string");
+        assert!(
+            out.contains("TryExec=/opt/my tools/tupper\n"),
+            "TryExec is a plain string"
+        );
         assert!(out.contains("X-Tupper-Profile=firefox\n"));
         // the marker belongs to the main section
         let main_end = out.find("[Desktop Action").unwrap();
@@ -580,16 +654,26 @@ Exec=other-tool --profile-manager
     #[test]
     fn unknown_program_keeps_field_codes() {
         let r = resolved(&["chromium"]);
-        let ctx = Launcher { reference: "chromium", resolved: &r, exe: Path::new("/usr/bin/tupper") };
+        let ctx = Launcher {
+            reference: "chromium",
+            resolved: &r,
+            exe: Path::new("/usr/bin/tupper"),
+        };
         let out = ctx
             .rewrite("[Desktop Entry]\nName=C\nExec=flatpak run org.chromium.Chromium %U\n")
             .unwrap();
-        assert!(out.contains("Exec=/usr/bin/tupper run chromium -- %U\n"), "{out}");
+        assert!(
+            out.contains("Exec=/usr/bin/tupper run chromium -- %U\n"),
+            "{out}"
+        );
     }
 
     #[test]
     fn exec_quoting() {
-        assert_eq!(split_exec(r#"a "b c" "d\"e" f"#).unwrap(), ["a", "b c", "d\"e", "f"]);
+        assert_eq!(
+            split_exec(r#"a "b c" "d\"e" f"#).unwrap(),
+            ["a", "b c", "d\"e", "f"]
+        );
         assert_eq!(split_exec("  a   b ").unwrap(), ["a", "b"]);
         assert!(split_exec("\"open").is_none());
         assert_eq!(quote_exec_arg("--flag=1"), "--flag=1");
@@ -609,7 +693,11 @@ Exec=other-tool --profile-manager
         let dir = std::env::temp_dir().join(format!("tupper-marker-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let shim = dir.join("shim");
-        fs::write(&shim, shim_script(Path::new("/bin/tupper"), "firefox", "firefox")).unwrap();
+        fs::write(
+            &shim,
+            shim_script(Path::new("/bin/tupper"), "firefox", "firefox"),
+        )
+        .unwrap();
         assert!(is_ours(&shim, "firefox"));
         assert!(!is_ours(&shim, "fire"));
         let entry = dir.join("x.desktop");

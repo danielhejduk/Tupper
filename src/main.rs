@@ -240,11 +240,16 @@ fn absolutize(raw: &str, cwd: &Path) -> String {
 impl SandboxOpts {
     /// The options as a profile layer, to merge on top of a profile.
     fn layer(&self) -> Result<Profile, String> {
-        let cwd = env::current_dir().map_err(|err| format!("finding the current directory: {err}"))?;
+        let cwd =
+            env::current_dir().map_err(|err| format!("finding the current directory: {err}"))?;
         let paths = |list: &[String]| list.iter().map(|p| absolutize(p, &cwd)).collect();
 
         let mut p = Profile {
-            state: if self.ephemeral { Some(String::new()) } else { self.name.clone() },
+            state: if self.ephemeral {
+                Some(String::new())
+            } else {
+                self.name.clone()
+            },
             ..Profile::default()
         };
 
@@ -362,7 +367,12 @@ fn show(reference: &str, opts: &SandboxOpts) -> Result<i32, String> {
 
 fn list_profiles() -> Result<i32, String> {
     let entries = Library::new().list();
-    let width = entries.iter().map(|e| e.name.len()).max().unwrap_or(0).max(4);
+    let width = entries
+        .iter()
+        .map(|e| e.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
     let mut text = format!("{:width$}  {:7}  DESCRIPTION\n", "NAME", "SOURCE");
     for entry in entries {
         let summary = match entry.summary {
@@ -370,7 +380,11 @@ fn list_profiles() -> Result<i32, String> {
             Ok((false, description)) => description.unwrap_or_default(),
             Err(err) => format!("(broken: {err})"),
         };
-        let line = format!("{:width$}  {:7}  {summary}", entry.name, entry.source.to_string());
+        let line = format!(
+            "{:width$}  {:7}  {summary}",
+            entry.name,
+            entry.source.to_string()
+        );
         text += line.trim_end();
         text.push('\n');
     }
@@ -380,19 +394,30 @@ fn list_profiles() -> Result<i32, String> {
 
 fn dispatch(cli: Cli) -> Result<i32, String> {
     match cli.command {
-        Some(Command::Run { profile, opts, args }) => run_profile(&profile, &opts, args),
+        Some(Command::Run {
+            profile,
+            opts,
+            args,
+        }) => run_profile(&profile, &opts, args),
         Some(Command::Profiles) => list_profiles(),
         Some(Command::Show { profile, opts }) => show(&profile, &opts),
-        Some(Command::InstallDesktop { profile, replace, remove }) => {
-            desktop::install_desktop(&profile, replace, remove)
-        }
-        Some(Command::Shim { profile, name, dir, remove }) => {
-            desktop::shim(&profile, name.as_deref(), dir.as_deref(), remove)
-        }
+        Some(Command::InstallDesktop {
+            profile,
+            replace,
+            remove,
+        }) => desktop::install_desktop(&profile, replace, remove),
+        Some(Command::Shim {
+            profile,
+            name,
+            dir,
+            remove,
+        }) => desktop::shim(&profile, name.as_deref(), dir.as_deref(), remove),
         Some(Command::List) => host::list(),
         Some(Command::RmState { name }) => host::rm_state(&name),
         None if cli.list => host::list(),
-        None if cli.rm_state => host::rm_state(cli.opts.name.as_deref().expect("clap requires --name")),
+        None if cli.rm_state => {
+            host::rm_state(cli.opts.name.as_deref().expect("clap requires --name"))
+        }
         None => run_adhoc(cli.profile.as_deref(), &cli.opts, cli.cmd),
     }
 }
@@ -470,16 +495,31 @@ mod tests {
 
     #[test]
     fn subcommands() {
-        let cli = parse(&["run", "firefox", "--no-audio", "--", "--private-window", "%u"]).unwrap();
+        let cli = parse(&[
+            "run",
+            "firefox",
+            "--no-audio",
+            "--",
+            "--private-window",
+            "%u",
+        ])
+        .unwrap();
         match cli.command {
-            Some(Command::Run { profile, opts, args }) => {
+            Some(Command::Run {
+                profile,
+                opts,
+                args,
+            }) => {
                 assert_eq!(profile, "firefox");
                 assert!(opts.no_audio);
                 assert_eq!(args, ["--private-window", "%u"]);
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(parse(&["profiles"]).unwrap().command, Some(Command::Profiles)));
+        assert!(matches!(
+            parse(&["profiles"]).unwrap().command,
+            Some(Command::Profiles)
+        ));
         assert!(matches!(
             parse(&["shim", "firefox", "--as", "ff"]).unwrap().command,
             Some(Command::Shim { name: Some(_), .. })
@@ -510,7 +550,9 @@ mod tests {
         assert_eq!(layer.env.set["BAR"], "1=2");
 
         assert!(parse(&["--ephemeral", "--name", "a", "x"]).is_err());
-        assert!(parse(&["--seccomp", "browser", "x"]).unwrap().opts.seccomp == Some(Preset::Nested));
+        assert!(
+            parse(&["--seccomp", "browser", "x"]).unwrap().opts.seccomp == Some(Preset::Nested)
+        );
     }
 
     #[test]
@@ -520,6 +562,9 @@ mod tests {
         assert_eq!(absolutize("?data", cwd), "?/work/data");
         assert_eq!(absolutize("!/abs", cwd), "!/abs");
         assert_eq!(absolutize("~/x", cwd), "~/x");
-        assert_eq!(absolutize("${XDG_DOWNLOAD_DIR}", cwd), "${XDG_DOWNLOAD_DIR}");
+        assert_eq!(
+            absolutize("${XDG_DOWNLOAD_DIR}", cwd),
+            "${XDG_DOWNLOAD_DIR}"
+        );
     }
 }

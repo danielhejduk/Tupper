@@ -59,7 +59,11 @@ pub fn run(spec: &Spec, rundir: &Path, uid: u32, gid: u32) -> Result<i32, String
         Ok(app) => reap_until(app),
         Err(err) => {
             eprintln!("tupper: running {}: {err}", spec.command[0]);
-            Ok(if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
+            Ok(if err.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            })
         }
     }
 }
@@ -98,7 +102,8 @@ impl Sandbox {
             .and_then(|d| fs::canonicalize(d).ok())
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
 
-        let dbus_socket = Some(rundir.join(DBUS_SOCKET)).filter(|s| spec.dbus.is_some() && s.exists());
+        let dbus_socket =
+            Some(rundir.join(DBUS_SOCKET)).filter(|s| spec.dbus.is_some() && s.exists());
 
         Ok(Sandbox {
             root,
@@ -121,8 +126,11 @@ impl Sandbox {
     }
 
     fn build(&mut self, spec: &Spec) -> Result<(), String> {
-        mount_change("/", MountPropagationFlags::REC | MountPropagationFlags::PRIVATE)
-            .context(|| "making mounts private")?;
+        mount_change(
+            "/",
+            MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+        )
+        .context(|| "making mounts private")?;
 
         mount_bind_recursive("/", &self.root).map_err(|err| {
             let hint = if err == Errno::PERM {
@@ -138,8 +146,14 @@ impl Sandbox {
         make_readonly(&self.root, &self.root, &skip)?;
 
         let proc_dir = self.inside(Path::new("/proc"));
-        mount("proc", &proc_dir, "proc", nosuid_nodev() | MountFlags::NOEXEC, None)
-            .context(|| "mounting /proc")?;
+        mount(
+            "proc",
+            &proc_dir,
+            "proc",
+            nosuid_nodev() | MountFlags::NOEXEC,
+            None,
+        )
+        .context(|| "mounting /proc")?;
         self.build_dev(spec)?;
 
         for (dir, mode) in PRIVATE_DIRS {
@@ -161,7 +175,9 @@ impl Sandbox {
             .push(("XDG_RUNTIME_DIR", Some(runtime_dir.display().to_string())));
 
         for path in KEEP_PATHS {
-            if let Ok(src) = fs::canonicalize(path) && self.is_private(&src) {
+            if let Ok(src) = fs::canonicalize(path)
+                && self.is_private(&src)
+            {
                 self.share(&src, true)?;
             }
         }
@@ -198,7 +214,7 @@ impl Sandbox {
             MountFlags::NOSUID | MountFlags::NOEXEC,
             c"newinstance,ptmxmode=0666,mode=620",
         )
-            .context(|| "mounting /dev/pts")?;
+        .context(|| "mounting /dev/pts")?;
 
         let shm = dev.join("shm");
         mkdir(&shm, 0o755)?;
@@ -265,7 +281,8 @@ impl Sandbox {
             self.env.push(("DISPLAY", Some(x11.display.clone())));
             if let Some(auth) = &x11.xauthority {
                 self.share(auth, true)?;
-                self.env.push(("XAUTHORITY", Some(auth.display().to_string())));
+                self.env
+                    .push(("XAUTHORITY", Some(auth.display().to_string())));
             }
         }
 
@@ -343,7 +360,13 @@ impl Sandbox {
         Ok(())
     }
 
-    fn spawn(&self, spec: &Spec, filter: Option<Filter>, uid: u32, gid: u32) -> std::io::Result<Pid> {
+    fn spawn(
+        &self,
+        spec: &Spec,
+        filter: Option<Filter>,
+        uid: u32,
+        gid: u32,
+    ) -> std::io::Result<Pid> {
         let (program, program_args) = spec.command.split_first().expect("spec has a command");
         let mut cmd = Command::new(program);
         cmd.args(program_args);
@@ -360,7 +383,11 @@ impl Sandbox {
                 None => cmd.env_remove(key),
             };
         }
-        let cwd = if self.cwd.is_dir() { &self.cwd } else { &self.home };
+        let cwd = if self.cwd.is_dir() {
+            &self.cwd
+        } else {
+            &self.home
+        };
         cmd.current_dir(cwd);
 
         let uid_map = format!("{uid} 0 1\n");
@@ -441,8 +468,7 @@ fn bind(src: &Path, target: &Path, ro: bool) -> Result<(), String> {
 
 fn bind_file(src: &Path, target: &Path) -> Result<(), String> {
     touch(target)?;
-    mount_bind(src, target)
-        .context(|| format!("binding {} to {}", src.display(), target.display()))
+    mount_bind(src, target).context(|| format!("binding {} to {}", src.display(), target.display()))
 }
 
 fn make_readonly(root: &Path, target: &Path, skip: &[PathBuf]) -> Result<(), String> {
@@ -489,8 +515,8 @@ fn locked_flags(options: &str) -> MountFlags {
 }
 
 fn read_mountinfo() -> Result<Vec<(PathBuf, String)>, String> {
-    let info = fs::read_to_string("/proc/self/mountinfo")
-        .context(|| "reading /proc/self/mountinfo")?;
+    let info =
+        fs::read_to_string("/proc/self/mountinfo").context(|| "reading /proc/self/mountinfo")?;
     Ok(info
         .lines()
         .filter_map(|line| {
@@ -540,7 +566,7 @@ fn loopback_up() -> rustix::io::Result<()> {
         _pad: [0; 22],
     };
     req.name[..2].copy_from_slice(b"lo");
-    
+
     // both ioctls take `struct ifreq` which `IfReq` matches in
     // layout for the fields the kernel uses here.
     unsafe {

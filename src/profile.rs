@@ -20,7 +20,8 @@ macro_rules! builtins {
 }
 
 builtins![
-    "default", "gui", "cli", "offline", "browser", "firefox", "chromium", "brave", "games", "steam",
+    "default", "gui", "cli", "offline", "browser", "firefox", "chromium", "brave", "games",
+    "steam",
 ];
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,11 +217,14 @@ impl Profile {
 pub fn validate_name(s: &str) -> Result<(), String> {
     let valid = !s.is_empty()
         && !s.starts_with('.')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     if valid {
         Ok(())
     } else {
-        Err(format!("invalid name '{s}': use only letters, digits, '-', '_' and '.', not starting with '.'"))
+        Err(format!(
+            "invalid name '{s}': use only letters, digits, '-', '_' and '.', not starting with '.'"
+        ))
     }
 }
 
@@ -352,7 +356,10 @@ impl Library {
         if stack.contains(&key) {
             let mut cycle: Vec<String> = stack.iter().map(|(n, _)| n.clone()).collect();
             cycle.push(found.name);
-            return Err(format!("profiles extend each other in a loop: {}", cycle.join(" -> ")));
+            return Err(format!(
+                "profiles extend each other in a loop: {}",
+                cycle.join(" -> ")
+            ));
         }
         let own = Profile::parse(&found.text, &found.origin)?;
 
@@ -374,7 +381,11 @@ impl Library {
             Some(base) => {
                 let mut chain = base.chain;
                 chain.insert(0, label);
-                Resolved { profile: base.profile.merge(own), is_abstract, chain }
+                Resolved {
+                    profile: base.profile.merge(own),
+                    is_abstract,
+                    chain,
+                }
             }
             None => Resolved {
                 profile: Profile::default().merge(own),
@@ -391,13 +402,17 @@ impl Library {
             found.insert((*name).to_owned(), Source::Builtin);
         }
         for (source, dir) in self.dirs.iter().rev() {
-            let Ok(entries) = fs::read_dir(dir) else { continue };
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
             for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
                 if path.extension().is_none_or(|e| e != "toml") {
                     continue;
                 }
-                let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
                 if validate_name(name).is_ok() {
                     found.insert(name.to_owned(), *source);
                 }
@@ -410,7 +425,11 @@ impl Library {
                     .find(&name, None)
                     .and_then(|f| Profile::parse(&f.text, &f.origin))
                     .map(|p| (p.is_abstract, p.description));
-                Entry { name, source, summary }
+                Entry {
+                    name,
+                    source,
+                    summary,
+                }
             })
             .collect()
     }
@@ -433,7 +452,10 @@ mod tests {
     fn library(user: &[(&str, &str)], system: &[(&str, &str)]) -> Library {
         let root = temp_dir();
         let mut dirs = Vec::new();
-        for (source, files, sub) in [(Source::User, user, "user"), (Source::System, system, "sys")] {
+        for (source, files, sub) in [
+            (Source::User, user, "user"),
+            (Source::System, system, "sys"),
+        ] {
             let dir = root.join(sub);
             fs::create_dir_all(&dir).unwrap();
             for (name, text) in files {
@@ -478,9 +500,23 @@ mod tests {
         assert!(!r.is_abstract);
         assert_eq!(r.profile.permissions.seccomp, Some(Preset::Nested));
         assert_eq!(r.profile.permissions.network, Some(true));
-        assert!(r.profile.dbus.talk.contains(&"org.freedesktop.portal.*".to_owned()));
-        assert!(r.profile.dbus.own.contains(&"org.mozilla.firefox.*".to_owned()));
-        let names: Vec<&str> = r.chain.iter().map(|c| c.split(' ').next().unwrap()).collect();
+        assert!(
+            r.profile
+                .dbus
+                .talk
+                .contains(&"org.freedesktop.portal.*".to_owned())
+        );
+        assert!(
+            r.profile
+                .dbus
+                .own
+                .contains(&"org.mozilla.firefox.*".to_owned())
+        );
+        let names: Vec<&str> = r
+            .chain
+            .iter()
+            .map(|c| c.split(' ').next().unwrap())
+            .collect();
         assert_eq!(names, ["firefox", "browser", "gui", "default"]);
     }
 
@@ -500,8 +536,11 @@ mod tests {
             "base",
         )
         .unwrap();
-        let over = Profile::parse("[permissions]\nnetwork = false\n[env.set]\nB = \"3\"\n", "over")
-            .unwrap();
+        let over = Profile::parse(
+            "[permissions]\nnetwork = false\n[env.set]\nB = \"3\"\n",
+            "over",
+        )
+        .unwrap();
         let p = base.merge(over);
         assert_eq!(p.state.as_deref(), Some("a"));
         assert_eq!(p.permissions.network, Some(false));
@@ -527,14 +566,24 @@ mod tests {
 
         // explicit builtin reference skips the user's file
         let builtin = lib.resolve("builtin:firefox").unwrap();
-        assert!(builtin.profile.filesystem.bind.iter().any(|b| b.contains("XDG_DOWNLOAD_DIR")));
+        assert!(
+            builtin
+                .profile
+                .filesystem
+                .bind
+                .iter()
+                .any(|b| b.contains("XDG_DOWNLOAD_DIR"))
+        );
     }
 
     #[test]
     fn system_sits_between_user_and_builtin() {
         let lib = library(
             &[("app", "extends = \"app\"\nstate = \"user\"\n")],
-            &[("app", "command = [\"app\"]\nstate = \"system\"\n[permissions]\naudio = false\n")],
+            &[(
+                "app",
+                "command = [\"app\"]\nstate = \"system\"\n[permissions]\naudio = false\n",
+            )],
         );
         let r = lib.resolve("app").unwrap();
         assert_eq!(r.profile.state.as_deref(), Some("user"));
@@ -545,18 +594,28 @@ mod tests {
     #[test]
     fn user_default_changes_everything() {
         let lib = library(
-            &[("default", "extends = \"default\"\n[permissions]\nnetwork = false\n")],
+            &[(
+                "default",
+                "extends = \"default\"\n[permissions]\nnetwork = false\n",
+            )],
             &[],
         );
         let r = lib.resolve("firefox").unwrap();
-        assert_eq!(r.profile.permissions.network, Some(true), "browser turns it back on");
+        assert_eq!(
+            r.profile.permissions.network,
+            Some(true),
+            "browser turns it back on"
+        );
         let r = lib.resolve("gui").unwrap();
         assert_eq!(r.profile.permissions.network, Some(false));
     }
 
     #[test]
     fn loops_are_reported() {
-        let lib = library(&[("a", "extends = \"b\"\n"), ("b", "extends = \"a\"\n")], &[]);
+        let lib = library(
+            &[("a", "extends = \"b\"\n"), ("b", "extends = \"a\"\n")],
+            &[],
+        );
         let err = lib.resolve("a").unwrap_err();
         assert!(err.contains("a -> b -> a"), "{err}");
     }
@@ -572,7 +631,11 @@ mod tests {
             &[],
         );
         assert!(lib.resolve("typo").unwrap_err().contains("netwrok"));
-        assert!(lib.resolve("empty").unwrap_err().contains("must not be empty"));
+        assert!(
+            lib.resolve("empty")
+                .unwrap_err()
+                .contains("must not be empty")
+        );
         assert!(lib.resolve("env").unwrap_err().contains("A=B"));
         assert!(lib.resolve("missing").unwrap_err().contains("no profile"));
         assert!(lib.resolve("../etc").is_err());
@@ -580,11 +643,17 @@ mod tests {
 
     #[test]
     fn listing() {
-        let lib = library(&[("mine", "description = \"Mine\"\ncommand = [\"x\"]\n")], &[]);
+        let lib = library(
+            &[("mine", "description = \"Mine\"\ncommand = [\"x\"]\n")],
+            &[],
+        );
         let entries = lib.list();
         let mine = entries.iter().find(|e| e.name == "mine").unwrap();
         assert_eq!(mine.source, Source::User);
-        assert_eq!(mine.summary.as_ref().unwrap(), &(false, Some("Mine".into())));
+        assert_eq!(
+            mine.summary.as_ref().unwrap(),
+            &(false, Some("Mine".into()))
+        );
         let browser = entries.iter().find(|e| e.name == "browser").unwrap();
         assert_eq!(browser.source, Source::Builtin);
         assert!(browser.summary.as_ref().unwrap().0);

@@ -2,7 +2,6 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-
 pub const USER_DIRS: &[(&str, &str)] = &[
     ("DESKTOP", "Desktop"),
     ("DOWNLOAD", "Downloads"),
@@ -22,7 +21,10 @@ pub fn home() -> Result<PathBuf, String> {
 }
 
 fn base_dir(var: &str, fallback: &str) -> Result<PathBuf, String> {
-    match env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()) {
+    match env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
         Some(dir) => Ok(dir),
         None => Ok(home()?.join(fallback)),
     }
@@ -87,7 +89,7 @@ fn parse_user_dir(text: &str, key: &str, home: &std::path::Path) -> Option<PathB
                 None
             }
         })
-            .next_back()
+        .next_back()
 }
 
 #[cfg(test)]

@@ -61,9 +61,7 @@ pub fn run(spec: &Spec) -> Result<i32, String> {
         });
     }
 
-    let status = init
-        .status()
-        .context(|| "starting sandbox init process")?;
+    let status = init.status().context(|| "starting sandbox init process")?;
     Ok(exit_code(status.code(), status.signal()))
 }
 
@@ -80,8 +78,10 @@ fn enter_namespaces(uid: u32, gid: u32) -> Result<(), String> {
     })?;
 
     fs::write("/proc/self/setgroups", "deny").context(|| "writing /proc/self/setgroups")?;
-    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).context(|| "writing /proc/self/uid_map")?;
-    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).context(|| "writing /proc/self/gid_map")?;
+    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
+        .context(|| "writing /proc/self/uid_map")?;
+    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
+        .context(|| "writing /proc/self/gid_map")?;
     Ok(())
 }
 
@@ -136,7 +136,7 @@ impl RunDir {
             .context(|| format!("creating {}", base.display()))?;
         let owner = fs::metadata(&base)
             .context(|| format!("checking {}", base.display()))?
-        .uid();
+            .uid();
         if owner != uid {
             return Err(format!("{} is owned by another user", base.display()));
         }
