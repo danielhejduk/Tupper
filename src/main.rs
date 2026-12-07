@@ -37,12 +37,6 @@ struct Cli {
     #[arg(short, long, value_name = "PROFILE", value_parser = parse_reference)]
     profile: Option<String>,
 
-    #[arg(long, hide = true, exclusive = true)]
-    list: bool,
-
-    #[arg(long, hide = true, requires = "name", conflicts_with = "cmd")]
-    rm_state: bool,
-
     #[command(flatten)]
     opts: SandboxOpts,
 
@@ -50,8 +44,8 @@ struct Cli {
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
-        required_unless_present_any = ["list", "rm_state", "profile"],
-        value_name = "CMD",
+        required_unless_present = "profile",
+        value_name = "CMD"
     )]
     cmd: Vec<String>,
 }
@@ -414,10 +408,6 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
         }) => desktop::shim(&profile, name.as_deref(), dir.as_deref(), remove),
         Some(Command::List) => host::list(),
         Some(Command::RmState { name }) => host::rm_state(&name),
-        None if cli.list => host::list(),
-        None if cli.rm_state => {
-            host::rm_state(cli.opts.name.as_deref().expect("clap requires --name"))
-        }
         None => run_adhoc(cli.profile.as_deref(), &cli.opts, cli.cmd),
     }
 }
@@ -525,14 +515,6 @@ mod tests {
             Some(Command::Shim { name: Some(_), .. })
         ));
         assert!(parse(&["install-desktop", "x", "--replace", "--remove"]).is_err());
-    }
-
-    #[test]
-    fn legacy_flags() {
-        assert!(parse(&["--list"]).unwrap().list);
-        let cli = parse(&["--rm-state", "--name", "box"]).unwrap();
-        assert!(cli.rm_state);
-        assert!(parse(&["--rm-state"]).is_err());
     }
 
     #[test]

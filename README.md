@@ -1,5 +1,5 @@
 # Tupper
-Tupper runs app in a sandbox on Linux. It needs no root and no deamon.
+Tupper runs app in a sandbox on Linux. It needs no root and no daemon.
 
 The app sees your system read-only and gets its own private home directory. It only gets what you allow it. Audio, GPU, network, folders you share and so on.
 
@@ -13,7 +13,7 @@ tupper --help                   # Get all commands
 ```
 
 ## Profiles
-A profile is a small TOML file that says what an app is allowed to do. Tupper ships with profiles for Firefox, Chromium, Brave and Steam, plus a few template to build on.
+A profile is a small TOML file that says what an app is allowed to do. Tupper ships with profiles for Firefox, Chromium, Brave and Steam, plus a few templates to build on.
 
 ## Good to know
 

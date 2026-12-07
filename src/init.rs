@@ -452,7 +452,7 @@ fn touch(path: &Path) -> Result<(), String> {
 }
 
 fn tmpfs(target: &Path, mode: u32) -> Result<(), String> {
-    let options = CString::new(format!("mode={mode:o}")).expect("no NUL byes");
+    let options = CString::new(format!("mode={mode:o}")).expect("no NUL bytes");
     mount("tmpfs", target, "tmpfs", nosuid_nodev(), options.as_c_str())
         .context(|| format!("mounting tmpfs on {}", target.display()))
 }
@@ -481,8 +481,12 @@ fn make_readonly(root: &Path, target: &Path, skip: &[PathBuf]) -> Result<(), Str
             continue;
         }
         let flags = MountFlags::BIND | MountFlags::RDONLY | locked_flags(&options);
-        mount_remount(&point, flags, "")
-            .context(|| format!("making {} read-only", relative.display()))?;
+        match mount_remount(&point, flags, "") {
+            // A mount under a directory only root can enter, such as
+            // Docker's: if tupper can't reach it, neither can the app.
+            Ok(()) | Err(Errno::ACCESS | Errno::NOENT) => {}
+            Err(err) => return Err(format!("making {} read-only: {err}", relative.display())),
+        }
     }
     Ok(())
 }

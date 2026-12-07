@@ -176,7 +176,12 @@ impl DbusProxy {
         let address = match env::var("DBUS_SESSION_BUS_ADDRESS") {
             Ok(addr) if !addr.is_empty() => addr,
             _ => {
-                let runtime = env::var_os("XDG_RUNTIME_DIR")?;
+                let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else {
+                    warn(
+                        "neither DBUS_SESSION_BUS_ADDRESS nor XDG_RUNTIME_DIR is set; D-Bus disabled",
+                    );
+                    return None;
+                };
                 let bus = PathBuf::from(runtime).join("bus");
                 if !bus.exists() {
                     warn("no session D-Bus found; D-Bus disabled");

@@ -259,7 +259,7 @@ fn devices(profile: &Profile, cwd: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn x11(home: &Path) -> Option<X11> {
     let Some(display) = env::var("DISPLAY").ok().filter(|d| !d.is_empty()) else {
-        warn("X11 requested but is not set; X11 disabled");
+        warn("X11 requested but DISPLAY is not set; X11 disabled");
         return None;
     };
     let socket = local_display(&display)
