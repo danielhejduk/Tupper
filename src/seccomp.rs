@@ -2,7 +2,7 @@
 //!
 //! Each preset denies a list of system calls and allows the rest. The
 //! filter is a classic BPF program assembled here rather than by a library,
-//! so that it can cover every way into the kernel on x86_64:
+//! so that it can cover every way into the kernel. On x86_64:
 //!
 //! - 64-bit calls get the preset's rules.
 //! - x32 calls (64-bit ABI, numbers with bit 30 set) get ENOSYS. They report
@@ -15,7 +15,19 @@
 //!   kernel that adds another way to mount or chroot doesn't open a hole.
 //!   Programs treat ENOSYS as "not supported here" and fall back.
 //!
-//! Any other architecture kills the process.
+//! On aarch64, 64-bit calls get the preset's rules, and newer ones ENOSYS,
+//! the same way. 32-bit ARM programs are killed: their calls have numbers
+//! of their own, which the filter doesn't know.
+//!
+//! Any other architecture kills the process. Built for one that has no
+//! table here, tupper runs without a filter.
+
+// the tables of other architectures are built for the tests only, and on
+// an architecture without one nothing here is used
+#![cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 
 use std::io;
 
@@ -40,25 +52,47 @@ pub enum Preset {
     Nested,
 }
 
+/// Whether there is a filter for the architecture tupper is built for.
+pub const SUPPORTED: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
+/// The program for the architecture tupper is built for, if it has one.
+fn native(preset: Preset) -> Option<Result<Vec<libc::sock_filter>, String>> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(x86::program(preset))
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(arm::program(preset))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = preset;
+        None
+    }
+}
+
 /// The filter for a preset, ready to install in a child before it runs the
 /// app.
 pub struct Filter(Vec<libc::sock_filter>);
 
 impl Filter {
-    /// Builds the filter for `preset`. Returns `None` for `off` and on
-    /// architectures other than x86_64.
+    /// Builds the filter for `preset`. Returns `None` for `off`, and on
+    /// architectures there is no filter for.
     pub fn new(preset: Preset) -> Result<Option<Filter>, String> {
         if preset == Preset::Off {
             return Ok(None);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            x86_64::program(preset).map(|p| Some(Filter(p)))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            crate::host::warn("seccomp filtering is only supported on x86_64; running without it");
-            Ok(None)
+        match native(preset) {
+            Some(program) => program
+                .map(|p| Some(Filter(p)))
+                .map_err(|err| format!("building the seccomp filter: {err}")),
+            None => {
+                crate::host::warn(
+                    "seccomp filtering is only supported on x86_64 and aarch64; running without it",
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -392,7 +426,8 @@ fn emit_rules(asm: &mut Asm, abi: &Abi, rules: &[Rule]) {
 }
 
 /// Builds the program for `abis`; the first is the native one, the only
-/// one checked for x32 numbers. ABIs marked `false` are killed.
+/// one checked for x32 numbers, which no other architecture has but which
+/// are far above any real call everywhere. ABIs marked `false` are killed.
 fn build(preset: Preset, abis: &[(&Abi, bool)]) -> Result<Vec<libc::sock_filter>, String> {
     const X32_BIT: u32 = 0x4000_0000;
     let rules = rules(preset);
@@ -425,8 +460,8 @@ fn build(preset: Preset, abis: &[(&Abi, bool)]) -> Result<Vec<libc::sock_filter>
     asm.assemble()
 }
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+#[cfg(any(target_arch = "x86_64", test))]
+mod x86 {
     use super::*;
 
     const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
@@ -435,7 +470,6 @@ mod x86_64 {
     pub fn program(preset: Preset) -> Result<Vec<libc::sock_filter>, String> {
         let i386_allowed = preset != Preset::Strict;
         build(preset, &[(&X86_64, true), (&I386, i386_allowed)])
-            .map_err(|err| format!("building the seccomp filter: {err}"))
     }
 
     /// From arch/x86/entry/syscalls/syscall_64.tbl.
@@ -561,13 +595,84 @@ mod x86_64 {
     };
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(any(target_arch = "aarch64", test))]
+mod arm {
+    use super::*;
+
+    const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+
+    pub fn program(preset: Preset) -> Result<Vec<libc::sock_filter>, String> {
+        build(preset, &[(&AARCH64, true)])
+    }
+
+    /// From include/uapi/asm-generic/unistd.h.
+    pub(super) static AARCH64: Abi = Abi {
+        audit_arch: AUDIT_ARCH_AARCH64,
+        newest: 472,
+        table: &[
+            ("acct", 89),
+            ("add_key", 217),
+            ("bpf", 280),
+            ("chroot", 51),
+            ("clock_settime", 112),
+            ("clone", 220),
+            ("clone3", 435),
+            ("delete_module", 106),
+            ("fchroot", 472),
+            ("finit_module", 273),
+            ("fsconfig", 431),
+            ("fsmount", 432),
+            ("fsopen", 430),
+            ("fspick", 433),
+            ("init_module", 105),
+            ("io_uring_enter", 426),
+            ("io_uring_register", 427),
+            ("io_uring_setup", 425),
+            ("ioctl", 29),
+            ("kexec_file_load", 294),
+            ("kexec_load", 104),
+            ("keyctl", 219),
+            ("lookup_dcookie", 18),
+            ("mount", 40),
+            ("mount_setattr", 442),
+            ("move_mount", 429),
+            ("nfsservctl", 42),
+            ("open_by_handle_at", 265),
+            ("open_tree", 428),
+            ("open_tree_attr", 467),
+            ("perf_event_open", 241),
+            ("pivot_root", 41),
+            ("process_vm_readv", 270),
+            ("process_vm_writev", 271),
+            ("ptrace", 117),
+            ("quotactl", 60),
+            ("quotactl_fd", 443),
+            ("reboot", 142),
+            ("request_key", 218),
+            ("setns", 268),
+            ("settimeofday", 170),
+            ("socket", 198),
+            ("swapoff", 225),
+            ("swapon", 224),
+            ("syslog", 116),
+            ("umount2", 39),
+            ("unshare", 97),
+            ("userfaultfd", 282),
+            ("vhangup", 58),
+        ],
+    };
+}
+
+#[cfg(test)]
 mod tests {
-    use super::x86_64::{I386, X86_64};
+    use super::arm::AARCH64;
+    use super::x86::{I386, X86_64};
     use super::*;
 
     const ARCH_X86_64: u32 = 0xc000_003e;
     const ARCH_I386: u32 = 0x4000_0003;
+    const ARCH_AARCH64: u32 = 0xc000_00b7;
+    const ARCH_ARM: u32 = 0x4000_0028;
 
     /// Runs `prog` the way the kernel would, on made-up seccomp data.
     fn eval(prog: &[libc::sock_filter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
@@ -603,8 +708,9 @@ mod tests {
         }
     }
 
+    /// The x86_64 program, which the tests below run on any architecture.
     fn program(preset: Preset) -> Vec<libc::sock_filter> {
-        Filter::new(preset).unwrap().unwrap().0
+        x86::program(preset).unwrap()
     }
 
     const ALL: [Preset; 3] = [Preset::Default, Preset::Strict, Preset::Nested];
@@ -617,13 +723,24 @@ mod tests {
             for rule in rules(preset) {
                 let known = |abi: &Abi| abi.table.iter().any(|(n, _)| *n == rule.name);
                 assert!(known(&X86_64) || known(&I386), "unknown call {}", rule.name);
+                // 64-bit ARM has every call x86_64 has, but for a few old ones
+                let x86_only = ["ioperm", "iopl", "uselib"];
+                assert!(
+                    known(&AARCH64) || !known(&X86_64) || x86_only.contains(&rule.name),
+                    "{} is missing from the aarch64 table",
+                    rule.name
+                );
             }
         }
     }
 
     #[test]
     fn tables_match_kernel_headers() {
-        for (abi, header) in [(&X86_64, "asm/unistd_64.h"), (&I386, "asm/unistd_32.h")] {
+        for (abi, header) in [
+            (&X86_64, "asm/unistd_64.h"),
+            (&I386, "asm/unistd_32.h"),
+            (&AARCH64, "asm-generic/unistd.h"),
+        ] {
             let text = ["/usr/include/", "/usr/include/x86_64-linux-gnu/"]
                 .iter()
                 .find_map(|dir| std::fs::read_to_string(format!("{dir}{header}")).ok());
@@ -632,14 +749,60 @@ mod tests {
                 continue;
             };
             for (name, nr) in abi.table {
-                let define = format!("#define __NR_{name} {nr}");
+                let define = format!("__NR_{name}");
+                let listed = text.lines().find_map(|line| {
+                    let mut words = line.split_whitespace();
+                    (words.next() == Some("#define") && words.next() == Some(&define))
+                        .then(|| words.next())
+                        .flatten()
+                });
                 // headers older than the call don't list it
-                let listed = text.contains(&format!("#define __NR_{name} "));
-                assert!(
-                    !listed || text.lines().any(|l| l.trim() == define),
-                    "{header}: {name} is not {nr}"
-                );
+                if let Some(listed) = listed {
+                    assert_eq!(listed, nr.to_string(), "{header}: {name}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn aarch64_gets_the_same_rules() {
+        let newuser = libc::CLONE_NEWUSER as u64;
+        let on = |preset, nr, args| eval(&arm::program(preset).unwrap(), ARCH_AARCH64, nr, args);
+        for preset in ALL {
+            assert_eq!(on(preset, 219, [0; 6]), EPERM, "keyctl");
+            assert_eq!(on(preset, 280, [0; 6]), EPERM, "bpf");
+            assert_eq!(on(preset, 29, [0, 0x5412, 0, 0, 0, 0]), EPERM, "TIOCSTI");
+            assert_eq!(on(preset, 29, [0, 0x5401, 0, 0, 0, 0]), RET_ALLOW, "TCGETS");
+            assert_eq!(on(preset, 172, [0; 6]), RET_ALLOW, "getpid");
+            assert_eq!(on(preset, 425, [0; 6]), ENOSYS, "io_uring_setup");
+            assert_eq!(on(preset, 473, [0; 6]), ENOSYS, "newer than the filter");
+            assert_eq!(on(preset, 97, [0; 6]), RET_ALLOW, "unshare of nothing");
+        }
+        for preset in [Preset::Default, Preset::Strict] {
+            assert_eq!(on(preset, 97, [newuser, 0, 0, 0, 0, 0]), EPERM, "unshare");
+            assert_eq!(on(preset, 220, [newuser, 0, 0, 0, 0, 0]), EPERM, "clone");
+            assert_eq!(on(preset, 435, [0; 6]), ENOSYS, "clone3");
+            assert_eq!(on(preset, 40, [0; 6]), EPERM, "mount");
+            assert_eq!(on(preset, 39, [0; 6]), EPERM, "umount2");
+            assert_eq!(on(preset, 472, [0; 6]), EPERM, "fchroot");
+        }
+        assert_eq!(on(Preset::Nested, 40, [0; 6]), RET_ALLOW, "mount");
+        assert_eq!(on(Preset::Nested, 435, [0; 6]), RET_ALLOW, "clone3");
+        assert_eq!(on(Preset::Default, 117, [0; 6]), RET_ALLOW, "ptrace");
+        assert_eq!(on(Preset::Strict, 117, [0; 6]), EPERM, "ptrace");
+        let socket = |family: i32| on(Preset::Strict, 198, [family as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(socket(libc::AF_UNIX), RET_ALLOW);
+        assert_eq!(socket(libc::AF_PACKET), ret_errno(libc::EAFNOSUPPORT));
+    }
+
+    #[test]
+    fn aarch64_kills_other_architectures() {
+        // 32-bit ARM programs have numbers of their own, which the filter
+        // doesn't know
+        for preset in ALL {
+            let prog = arm::program(preset).unwrap();
+            assert_eq!(eval(&prog, ARCH_ARM, 20, [0; 6]), RET_KILL);
+            assert_eq!(eval(&prog, ARCH_X86_64, 39, [0; 6]), RET_KILL);
         }
     }
 
@@ -778,6 +941,7 @@ mod tests {
         move || unsafe { libc::syscall(nr, args[0], args[1], args[2]) }
     }
 
+    #[cfg(target_arch = "x86_64")]
     /// A 32-bit system call through `int 0x80`, which the kernel runs on
     /// the i386 table. Returns the raw result (-errno on failure).
     fn int80(nr: u32, a: u32, b: u32, c: u32) -> libc::c_long {
@@ -814,6 +978,9 @@ mod tests {
 
     #[test]
     fn ordinary_calls_pass() {
+        if !SUPPORTED {
+            return;
+        }
         for preset in ALL {
             assert_eq!(errno_with(preset, sys(libc::SYS_getpid, [0; 3])), 0);
             // an ordinary ioctl on a bad fd reaches the kernel
@@ -826,6 +993,9 @@ mod tests {
 
     #[test]
     fn dangerous_calls_are_denied() {
+        if !SUPPORTED {
+            return;
+        }
         for preset in ALL {
             assert_eq!(
                 errno_with(preset, sys(libc::SYS_keyctl, [0; 3])),
@@ -844,7 +1014,8 @@ mod tests {
                 errno_with(preset, sys(libc::SYS_ioctl, [-1, 0x541c, 0])),
                 libc::EPERM
             );
-            // the same call through the x32 numbering
+            // the same call through the x32 numbering; elsewhere, a number
+            // far above any real call
             let keyctl_x32 = libc::SYS_keyctl | 0x4000_0000;
             assert_eq!(errno_with(preset, sys(keyctl_x32, [0; 3])), libc::ENOSYS);
         }
@@ -855,6 +1026,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn i386_calls_are_filtered_by_the_kernel_too() {
         // kernels without 32-bit support answer ENOSYS (or kill the child)
@@ -877,6 +1049,9 @@ mod tests {
 
     #[test]
     fn nesting() {
+        if !SUPPORTED {
+            return;
+        }
         let newuser = libc::CLONE_NEWUSER as libc::c_long;
         for preset in [Preset::Default, Preset::Strict] {
             assert_eq!(
@@ -910,6 +1085,9 @@ mod tests {
 
     #[test]
     fn strict_extras() {
+        if !SUPPORTED {
+            return;
+        }
         let ptrace = sys(
             libc::SYS_ptrace,
             [libc::PTRACE_PEEKDATA as libc::c_long, 1, 0],

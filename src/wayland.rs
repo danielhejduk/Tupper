@@ -2,7 +2,7 @@
 //! `wp_security_context_v1` protocol.
 //!
 //! Connections to the socket are tagged as sandboxed, and compositors that
-//! support the protocol (wlroots-based ones such as Sway, Hyprland, KDE)
+//! support the protocol (Sway and other wlroots-based ones, Hyprland, KDE)
 //! then withhold privileged protocols from them: screen capture, clipboard
 //! managers, virtual keyboards and the like. tupper speaks just enough of
 //! the Wayland wire format to set the socket up, so it needs no library.
@@ -71,6 +71,13 @@ impl SecurityContext {
             _close: close_write,
         }))
     }
+}
+
+/// Whether the compositor at `compositor` can give sandboxes a
+/// restricted socket.
+pub fn supports_security_context(compositor: &Path) -> io::Result<bool> {
+    let mut conn = Connection::new(UnixStream::connect(compositor)?)?;
+    Ok(conn.find_global(MANAGER)?.is_some())
 }
 
 const DISPLAY: u32 = 1;

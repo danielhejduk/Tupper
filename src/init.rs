@@ -2,7 +2,7 @@
 //! app in it, passes signals on to it and reaps its children.
 
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::OwnedFd;
@@ -27,7 +27,7 @@ use crate::host::{DBUS_SOCKET, RESOLV_CONF, WAYLAND_SOCKET, state_home, warn};
 use crate::landlock::Ruleset;
 use crate::profile::Network;
 use crate::seccomp::Filter;
-use crate::spec::Spec;
+use crate::spec::{Bind, Spec};
 use crate::{Context, exit_code};
 
 const PRIVATE_DIRS: &[(&str, u32)] = &[
@@ -141,15 +141,22 @@ pub fn writable_paths(spec: &Spec, home: &Path, runtime_dir: Option<&Path>) -> V
     paths.extend(["/dev", "/proc"].map(PathBuf::from));
     paths.push(home.to_path_buf());
     paths.extend(runtime_dir.map(Path::to_path_buf));
-    paths.extend(spec.binds.iter().filter(|b| !b.ro).map(|b| b.path.clone()));
+    // these are mounted where they resolve to, not where a symlink says
+    let resolved = |path: &PathBuf| fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    paths.extend(
+        spec.binds
+            .iter()
+            .filter(|b| !b.ro)
+            .map(|b| resolved(&b.path)),
+    );
     // hidden directories are empty private ones
-    paths.extend(spec.hide.iter().cloned());
+    paths.extend(spec.hide.iter().map(resolved));
     paths
 }
 
 /// Whether the kernel still lets programs push input with TIOCSTI;
 /// `dev.tty.legacy_tiocsti = 0` turns that off for everyone.
-fn tiocsti_allowed() -> bool {
+pub fn tiocsti_allowed() -> bool {
     fs::read_to_string("/proc/sys/dev/tty/legacy_tiocsti").map_or(true, |v| v.trim() != "0")
 }
 
@@ -157,6 +164,12 @@ fn has_terminal() -> bool {
     std::io::stdin().is_terminal()
         || std::io::stdout().is_terminal()
         || std::io::stderr().is_terminal()
+}
+
+/// Something to do to the sandbox's filesystem, at a host path.
+enum Step<'a> {
+    Share(PathBuf, &'a Bind),
+    Hide(PathBuf),
 }
 
 struct Sandbox {
@@ -210,8 +223,12 @@ impl Sandbox {
         })
     }
 
+    /// Where a path of the sandbox is while it is being built. Symlinks
+    /// on the way are followed as the app will see them: a saved home may
+    /// hold some that point anywhere, and following those from here would
+    /// lead to the host's files.
     fn inside(&self, path: &Path) -> PathBuf {
-        self.root.join(path.strip_prefix("/").unwrap_or(path))
+        resolve_in(&self.root, path).0
     }
 
     fn is_private(&self, path: &Path) -> bool {
@@ -255,23 +272,26 @@ impl Sandbox {
             }
         }
 
-        // hidden directories become empty and private, so paths shared
-        // below can still be created in them
+        // Hidden directories become empty and private, so paths shared
+        // below can still be created in them. What is hidden inside a
+        // shared path waits until that path is there.
+        let shared: Vec<PathBuf> = spec
+            .binds
+            .iter()
+            .filter_map(|bind| fs::canonicalize(&bind.path).ok())
+            .collect();
+        let mut steps = Vec::new();
         for path in &spec.hide {
             let Ok(path) = fs::canonicalize(path) else {
                 continue;
             };
-            if path == Path::new("/") || self.is_private(&path) {
+            if path == Path::new("/") {
                 continue;
             }
-            if path.is_dir() {
-                tmpfs(&self.inside(&path), 0o755)?;
-                self.private.push(path);
-            } else {
-                let empty = self.rundir.join("empty");
-                touch(&empty)?;
-                bind_file(&empty, &self.inside(&path))?;
-                make_readonly(&self.root, &self.inside(&path), &[])?;
+            if shared.iter().any(|dir| path.starts_with(dir)) {
+                steps.push(Step::Hide(path));
+            } else if !self.is_private(&path) {
+                self.hide(&path)?;
             }
         }
 
@@ -311,12 +331,26 @@ impl Sandbox {
 
         self.share_desktop(spec)?;
         for bind in &spec.binds {
-            let src = match fs::canonicalize(&bind.path) {
-                Ok(src) => src,
-                Err(_) if bind.optional => continue,
+            match fs::canonicalize(&bind.path) {
+                Ok(src) => steps.push(Step::Share(src, bind)),
+                Err(_) if bind.optional => {}
                 Err(err) => return Err(format!("sharing {}: {err}", bind.path.display())),
-            };
-            self.share(&src, bind.ro)?;
+            }
+        }
+        // Outer paths first, so that a path inside another lands on top of
+        // it; where a path is both shared and hidden, it stays hidden.
+        steps.sort_by_key(|step| match step {
+            Step::Share(src, _) => (src.components().count(), false),
+            Step::Hide(path) => (path.components().count(), true),
+        });
+        for step in steps {
+            match step {
+                Step::Share(src, bind) => {
+                    self.share(&src, bind.ro)?;
+                    self.keep_name(&bind.path, &src, bind.ro);
+                }
+                Step::Hide(path) => self.hide(&path)?,
+            }
         }
 
         // The app starts in the home directory when the current one isn't
@@ -496,6 +530,57 @@ impl Sandbox {
         }
     }
 
+    /// Covers a host path with an empty directory or file.
+    fn hide(&mut self, path: &Path) -> Result<(), String> {
+        let target = self.inside(path);
+        if path.is_dir() {
+            tmpfs(&target, 0o755)?;
+            self.private.push(path.to_path_buf());
+        } else {
+            let empty = self.rundir.join("empty");
+            touch(&empty)?;
+            bind_file(&empty, &target)?;
+            make_readonly(&self.root, &target, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Makes a shared path reachable under the name it was given by, when
+    /// that name leads to `src` through symlinks the sandbox doesn't have:
+    /// a `~/Downloads` that points at another drive, say.
+    fn keep_name(&self, given: &Path, src: &Path, ro: bool) {
+        for (link, target) in resolve_in(Path::new("/"), given).1 {
+            // the name itself, not what a symlink there leads to
+            let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+                continue;
+            };
+            let inside = self.inside(parent).join(name);
+            let result = match inside.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(()),
+                // something saved in the sandbox's home is in the way;
+                // the shared path goes on top of it
+                Ok(_) if fs::canonicalize(&link).is_ok_and(|to| to == src) => {
+                    bind(src, &inside, ro)
+                }
+                Ok(_) => Err(format!("{} is in the way", link.display())),
+                Err(_) => inside
+                    .parent()
+                    .map_or(Ok(()), |parent| mkdir(parent, 0o755))
+                    .and_then(|()| {
+                        symlink(&target, &inside).context(|| format!("creating {}", link.display()))
+                    }),
+            };
+            if let Err(err) = result {
+                warn(&format!(
+                    "{err}; {} is shared as {} only",
+                    given.display(),
+                    src.display()
+                ));
+                return;
+            }
+        }
+    }
+
     fn share(&self, src: &Path, ro: bool) -> Result<(), String> {
         let target = self.inside(src);
         if src.is_dir() {
@@ -585,6 +670,40 @@ fn reap_until(app: Pid) -> Result<i32, String> {
             Err(err) => return Err(format!("waiting for app: {err}")),
         }
     }
+}
+
+/// Resolves `path` as a process whose root is `root` would, without ever
+/// following a symlink out of `root`. Returns where it ends up, and the
+/// symlinks met on the way: where each one is, and what it points at.
+/// Parts that don't exist are kept as they are.
+fn resolve_in(root: &Path, path: &Path) -> (PathBuf, Vec<(PathBuf, PathBuf)>) {
+    const MAX_LINKS: usize = 40;
+    let mut links = Vec::new();
+    let mut todo: Vec<OsString> = path.iter().rev().map(OsString::from).collect();
+    let mut at = root.to_path_buf();
+    while let Some(part) = todo.pop() {
+        if part == "/" || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if at != root {
+                at.pop();
+            }
+            continue;
+        }
+        let next = at.join(&part);
+        match fs::read_link(&next) {
+            Ok(target) if links.len() < MAX_LINKS => {
+                if target.is_absolute() {
+                    at = root.to_path_buf();
+                }
+                todo.extend(target.iter().rev().map(OsString::from));
+                links.push((next, target));
+            }
+            _ => at = next,
+        }
+    }
+    (at, links)
 }
 
 /// Whether two paths are the same directory, as a bind mount shows it.
@@ -752,4 +871,82 @@ fn loopback_up() -> rustix::io::Result<()> {
         ioctl(&sock, Updater::<SIOCSIFFLAGS, IfReq>::new(&mut req))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Profile;
+
+    /// A directory with `real/sub`, `abs -> real` (absolute) and
+    /// `rel -> abs` (relative).
+    fn tree(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("tupper-init-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real/sub")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        symlink(dir.join("real"), dir.join("abs")).unwrap();
+        symlink("abs", dir.join("rel")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn symlinks_on_the_way_to_a_path() {
+        let dir = tree("links");
+        let root = Path::new("/");
+        assert_eq!(
+            resolve_in(root, &dir.join("real/sub")),
+            (dir.join("real/sub"), vec![])
+        );
+        assert_eq!(
+            resolve_in(root, &dir.join("rel/sub")),
+            (
+                dir.join("real/sub"),
+                vec![
+                    (dir.join("rel"), PathBuf::from("abs")),
+                    (dir.join("abs"), dir.join("real")),
+                ]
+            )
+        );
+        assert_eq!(
+            resolve_in(root, &dir.join("real/../abs/./sub/new/file")),
+            (
+                dir.join("real/sub/new/file"),
+                vec![(dir.join("abs"), dir.join("real"))]
+            )
+        );
+        // a loop ends
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(!resolve_in(root, &dir.join("loop/x")).1.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlinks_stay_inside_the_root() {
+        let dir = tree("root");
+        let root = dir.join("real");
+        symlink("/sub", root.join("absolute")).unwrap();
+        symlink("../../../../sub", root.join("upwards")).unwrap();
+        for name in ["absolute", "upwards", "../../sub", "/sub"] {
+            assert_eq!(
+                resolve_in(&root, Path::new(name)).0,
+                root.join("sub"),
+                "{name}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn landlock_gets_shared_paths_resolved() {
+        let dir = tree("landlock");
+        let mut profile = Profile::default();
+        profile.filesystem.bind = vec![dir.join("rel/sub").display().to_string()];
+        profile.filesystem.hide = vec![dir.join("abs").display().to_string()];
+        let spec = Spec::build(None, &profile, vec!["x".into()]).unwrap();
+        let paths = writable_paths(&spec, Path::new("/home/u"), None);
+        assert!(paths.contains(&dir.join("real/sub")), "{paths:?}");
+        assert!(paths.contains(&dir.join("real")), "{paths:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

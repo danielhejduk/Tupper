@@ -45,6 +45,7 @@ tupper --network=pasta some-app     # internet, but not the host's localhost
 tupper --no-network --bind ~/Data some-app
 tupper ps                           # list running sandboxes
 tupper enter PID                    # open a shell inside one
+tupper check                        # which protections work on this system
 tupper --help                       # all commands and options
 ```
 
@@ -55,6 +56,10 @@ sandbox, and relative paths don't find your files. Use `--bind .` or
 
 Command-line options override the profile. Most permissions come in pairs,
 such as `--audio` and `--no-audio`.
+
+Some protections depend on the kernel, the compositor or the optional
+helpers. A sandbox started without one of them runs with less protection
+rather than not at all, and `tupper check` shows which ones you have.
 
 ## Profiles
 
@@ -180,8 +185,17 @@ with `state` or `--name`. `filesystem.hide` or `--hide` covers more paths,
 such as extra drives or `/srv`. With Landlock, the kernel enforces the
 read-only rule a second time.
 
-**Wayland.** Where the compositor supports `wp_security_context_v1` (Sway,
-Hyprland, KDE and other wlroots-based ones), the app gets a socket marked as
+Shared and hidden paths can sit inside each other, and the inner one wins:
+`--bind ~/Projects --hide ~/Projects/.env` shares the folder without the
+file. A path that is both shared and hidden stays hidden. A shared path
+that is a symlink, such as a `~/Downloads` pointing at another drive, is
+there under both names.
+
+Files that whatever started tupper left open are closed for the app, apart
+from standard input, output and error.
+
+**Wayland.** Where the compositor supports `wp_security_context_v1` (Sway
+and other wlroots-based ones, Hyprland, KDE), the app gets a socket marked as
 sandboxed. Those compositors withhold privileged protocols from it, such as
 screen capture, clipboard managers and virtual keyboards. Elsewhere the app
 gets the compositor's ordinary socket.
@@ -235,9 +249,10 @@ portals need. The system bus isn't shared.
   (`dev.tty.legacy_tiocsti = 0`). In its own session, the app also has no
   job control.
 
-The filter covers 64-bit and 32-bit programs, rejects the x32 ABI, and
-answers system calls newer than it knows with ENOSYS. It is built for
-x86_64. On other architectures, tupper runs without one and warns.
+The filter answers system calls newer than it knows with ENOSYS. On x86_64
+it covers 64-bit and 32-bit programs and rejects the x32 ABI. On 64-bit ARM
+it covers 64-bit programs, and 32-bit ones can't run in a sandbox. On other
+architectures, tupper runs without a filter and warns.
 
 **Signals.** Closing the terminal or `kill` passes the signal to the app, so
 it can shut down cleanly before tupper cleans up.
@@ -256,7 +271,14 @@ What it doesn't protect against:
   app. The seccomp filter and Landlock reduce that exposure but don't remove
   it.
 - **What you share.** A read-write bind, the host network, X11, PipeWire or
-  a broad `[dbus]` list is as dangerous as the thing it reaches.
+  a broad `[dbus]` list is as dangerous as the thing it reaches. So are
+  devices: with `/dev/uinput`, which the `games` profile shares for Steam
+  Input, an app can type and click in your session.
+- **Hiding inside a read-write share.** The app can't open what is hidden,
+  but it can move the folders around it, so that on the next run the path
+  that is hidden is no longer the one holding your file. Tupper warns when
+  a path to hide is missing, but keep secrets out of folders you share
+  read-write.
 - **Reading system files.** Everything outside the private directories is
   readable unless hidden, including `/etc` and other users' world-readable
   files.

@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,39 @@ static INIT_PID: AtomicI32 = AtomicI32::new(0);
 /// A signal that arrived before init was started.
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+/// Marks every descriptor above stderr close-on-exec. Whatever started
+/// tupper may have left some open, and a directory among them would give
+/// the app a way out of the sandbox.
+fn seal_inherited_descriptors() {
+    // SAFETY: plain system calls on descriptor numbers
+    unsafe {
+        if libc::syscall(
+            libc::SYS_close_range,
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) == 0
+        {
+            return;
+        }
+    }
+    // kernels older than 5.11
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let open: Vec<i32> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in open {
+        // SAFETY: as above
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 pub fn run(spec: &Spec) -> Result<i32, String> {
+    seal_inherited_descriptors();
     let uid = getuid().as_raw();
     let gid = getgid().as_raw();
 
@@ -182,7 +214,7 @@ pub fn run(spec: &Spec) -> Result<i32, String> {
     Ok(exit_code(status.code(), status.signal()))
 }
 
-fn enter_namespaces(uid: u32, gid: u32) -> Result<(), String> {
+pub fn enter_namespaces(uid: u32, gid: u32) -> Result<(), String> {
     // SAFETY: we are single-threaded; signal-hook's low-level handlers
     // start no thread
     unsafe { unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWPID) }.map_err(|err| {
@@ -281,7 +313,7 @@ fn pasta_resolv_conf(host: &str) -> String {
     out
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+pub fn find_program(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|path| path.is_file())
@@ -316,6 +348,20 @@ pub fn rm_state(name: &str) -> Result<i32, String> {
     let dir = state_root()?.join(name);
     if !dir.exists() {
         return Err(format!("no sandbox named '{name}'"));
+    }
+    let home = dir.join("home");
+    let in_use = running(getuid().as_raw()).into_iter().find(|(_, rundir)| {
+        Spec::load(rundir).is_ok_and(|spec| {
+            spec.state
+                .as_deref()
+                .and_then(|state| state_home(state).ok())
+                .is_some_and(|used| used == home)
+        })
+    });
+    if let Some((pid, _)) = in_use {
+        return Err(format!(
+            "'{name}' is in use by a running sandbox (process {pid}, see `tupper ps`); stop it first"
+        ));
     }
     fs::remove_dir_all(&dir).context(|| format!("removing {}", dir.display()))?;
     Ok(0)
@@ -377,6 +423,7 @@ fn children(pid: u32) -> Vec<u32> {
 /// Runs `cmd` inside the sandbox started by tupper process `pid`, with the
 /// app's namespaces, environment and restrictions.
 pub fn enter(pid: u32, cmd: Vec<String>) -> Result<i32, String> {
+    seal_inherited_descriptors();
     let uid = getuid().as_raw();
     let dir = running(uid)
         .into_iter()
@@ -508,12 +555,7 @@ impl RunDir {
             .mode(0o700)
             .create(&base)
             .context(|| format!("creating {}", base.display()))?;
-        let owner = fs::metadata(&base)
-            .context(|| format!("checking {}", base.display()))?
-            .uid();
-        if owner != uid {
-            return Err(format!("{} is owned by another user", base.display()));
-        }
+        check_private_dir(&base, uid)?;
 
         // run directories of sandboxes that were killed
         if let Ok(entries) = fs::read_dir(&base) {
@@ -542,6 +584,24 @@ impl RunDir {
         }
         Ok(rundir)
     }
+}
+
+/// Checks that `dir` is a directory of this user's, and closes it to
+/// everyone else. Without `XDG_RUNTIME_DIR` it is in /tmp, where anyone could
+/// have made it first.
+fn check_private_dir(dir: &Path, uid: u32) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).context(|| format!("checking {}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    if meta.uid() != uid {
+        return Err(format!("{} is owned by another user", dir.display()));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .context(|| format!("closing {} to other users", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Removes a run directory: the files in it and the empty directories
@@ -789,6 +849,29 @@ mod tests {
         // a non-empty directory stops it: that would be a leaked mount
         assert!(dir.join("nonempty/inner").exists());
         assert!(!dir.join("root").exists() && !dir.join("spec.toml").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_run_directory_base_must_be_ours_alone() {
+        use std::os::unix::fs::symlink;
+        let base = env::temp_dir().join(format!("tupper-base-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real")).unwrap();
+        let uid = getuid().as_raw();
+        let mode = |mode| fs::set_permissions(base.join("real"), PermissionsExt::from_mode(mode));
+
+        mode(0o700).unwrap();
+        assert_eq!(check_private_dir(&base.join("real"), uid), Ok(()));
+        // someone else could have put a symlink where the directory goes
+        symlink(base.join("real"), base.join("link")).unwrap();
+        assert!(check_private_dir(&base.join("link"), uid).is_err());
+        assert!(check_private_dir(&base.join("real"), uid + 1).is_err());
+        // one of ours that others can get into is closed to them
+        mode(0o755).unwrap();
+        assert_eq!(check_private_dir(&base.join("real"), uid), Ok(()));
+        let closed = fs::metadata(base.join("real")).unwrap().mode() & 0o777;
+        assert_eq!(closed, 0o700);
         fs::remove_dir_all(&base).unwrap();
     }
 

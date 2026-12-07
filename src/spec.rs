@@ -102,7 +102,16 @@ impl Spec {
         for raw in &profile.filesystem.hide {
             let (optional, raw) = split_optional(raw);
             match expand(raw, &cwd) {
-                Ok(path) => hide.push(path),
+                Ok(path) => {
+                    // worth knowing: the app may have moved what was here
+                    if !optional && path.symlink_metadata().is_err() {
+                        warn(&format!(
+                            "nothing to hide at {}: it does not exist ('?{raw}' if that is expected)",
+                            path.display()
+                        ));
+                    }
+                    hide.push(path);
+                }
                 Err(_) if optional => {}
                 Err(err) => return Err(format!("filesystem.hide: {err}")),
             }
@@ -182,9 +191,8 @@ pub fn app_id(profile: Option<&str>) -> String {
     format!("io.github.danielhejduk.tupper.{element}")
 }
 
-/// Finds the compositor's socket. Warns when it is missing on a desktop,
-/// which on an X11 session is the usual reason graphical apps fail.
-fn wayland_socket(x11: bool) -> Option<PathBuf> {
+/// Where the compositor's socket is, if there is one.
+pub fn wayland_socket_path() -> Option<PathBuf> {
     let display = env::var("WAYLAND_DISPLAY").unwrap_or_default();
     let display = if display.is_empty() {
         "wayland-0".to_owned()
@@ -198,7 +206,13 @@ fn wayland_socket(x11: bool) -> Option<PathBuf> {
             .filter(|d| !d.is_empty())
             .map(|d| PathBuf::from(d).join(display))
     };
-    let socket = socket.filter(|s| s.exists());
+    socket.filter(|s| s.exists())
+}
+
+/// Finds the compositor's socket. Warns when it is missing on a desktop,
+/// which on an X11 session is the usual reason graphical apps fail.
+fn wayland_socket(x11: bool) -> Option<PathBuf> {
+    let socket = wayland_socket_path();
     let x11_session = env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "x11")
         || env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
     if socket.is_none() && x11_session && !x11 {

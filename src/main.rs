@@ -1,3 +1,4 @@
+mod check;
 mod desktop;
 mod host;
 mod init;
@@ -100,6 +101,8 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// Show which protections work on this system
+    Check,
     /// List the running sandboxes
     Ps,
     /// Run a command inside a running sandbox [default: a shell]
@@ -460,6 +463,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             dir,
             remove,
         }) => desktop::shim(&profile, name.as_deref(), dir.as_deref(), remove),
+        Some(Command::Check) => check::run(),
         Some(Command::Ps) => host::ps(),
         Some(Command::Enter { pid, cmd }) => host::enter(pid, cmd),
         Some(Command::List) => host::list(),
@@ -508,6 +512,9 @@ fn main() {
     } else if args.peek().is_some_and(|a| a == host::PROXY_FLAG) {
         args.next();
         host::proxy_main(args)
+    } else if args.peek().is_some_and(|a| a == check::PROBE_FLAG) {
+        args.next();
+        check::probe_main(args)
     } else {
         dispatch(Cli::parse())
     };
