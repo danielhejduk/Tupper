@@ -1,0 +1,60 @@
+name: Release
+
+# A tag such as v0.2.0 gets a release with the x86_64 binary attached. If
+# the release already exists, the binary is added to it.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # the oldest runner, so that the binary also runs with an older glibc
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          built=$("target/$TARGET/release/tupper" --version)
+          tagged=${GITHUB_REF_NAME#v}
+          # v1.2.3-rc.1 is a pre-release of 1.2.3
+          if [ "$built" != "tupper ${tagged%%-*}" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match '$built'"
+            exit 1
+          fi
+      - name: Package
+        run: |
+          name="tupper-$GITHUB_REF_NAME-$TARGET"
+          bin="target/$TARGET/release/tupper"
+          mkdir -p "$name/completions"
+          cp "$bin" README.md LICENSE "$name/"
+          "$bin" completions bash > "$name/completions/tupper.bash"
+          "$bin" completions zsh > "$name/completions/_tupper"
+          "$bin" completions fish > "$name/completions/tupper.fish"
+          "$bin" man > "$name/tupper.1"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          else
+            case "$GITHUB_REF_NAME" in
+              *-*) prerelease=--prerelease ;;
+              *) prerelease= ;;
+            esac
+            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" \
+              --verify-tag --generate-notes $prerelease
+          fi

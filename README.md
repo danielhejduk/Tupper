@@ -15,6 +15,10 @@ to build:
 cargo install --git https://github.com/danielhejduk/Tupper
 ```
 
+Or take the x86_64 binary from the
+[releases](https://github.com/danielhejduk/Tupper/releases): unpack the
+archive and put `tupper` somewhere on your `PATH`.
+
 Optional helpers, found on `PATH` when needed:
 
 - `xdg-dbus-proxy` filters the session D-Bus. Without it, sandboxes get no
