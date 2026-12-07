@@ -2,13 +2,21 @@ description = "Defaults inherited by every profile"
 abstract = true
 
 [permissions]
+# a restricted Wayland socket, where the compositor supports it
 wayland = true
 x11 = false
+# PulseAudio: speakers and microphone
 audio = true
+# PipeWire also reaches cameras and screen capture streams
+pipewire = false
 gpu = true
+# true (the host's network), false, or "pasta" (no access to the host's
+# localhost)
 network = true
 dbus = true
 seccomp = "default"
+# landlock is on unless seccomp = "nested", which it would break; set it
+# to false to turn it off
 
 [devices]
 webcam = false

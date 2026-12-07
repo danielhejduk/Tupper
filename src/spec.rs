@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::host::warn;
-use crate::profile::Profile;
+use crate::profile::{Network, Profile};
 use crate::seccomp::Preset;
 use crate::xdg;
 
@@ -19,11 +19,16 @@ pub struct Spec {
     pub command: Vec<String>,
     /// Persistent home to use, by name; a throwaway one when `None`.
     pub state: Option<String>,
-    pub wayland: bool,
+    /// Identifies the app to portals and the compositor.
+    pub app_id: String,
+    /// The compositor's socket, when Wayland is allowed and running.
+    pub wayland: Option<PathBuf>,
     pub audio: bool,
+    pub pipewire: bool,
     pub gpu: bool,
-    pub network: bool,
+    pub network: Network,
     pub seccomp: Preset,
+    pub landlock: bool,
     /// Device nodes and directories under /dev to share.
     pub devices: Vec<PathBuf>,
     /// The app's complete environment, before the sandbox's own variables.
@@ -31,6 +36,8 @@ pub struct Spec {
     pub x11: Option<X11>,
     pub dbus: Option<DbusRules>,
     pub binds: Vec<Bind>,
+    /// Host paths to cover with something empty; missing ones are skipped.
+    pub hide: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,15 +98,45 @@ impl Spec {
             }
         }
 
+        let mut hide = Vec::new();
+        for raw in &profile.filesystem.hide {
+            let (optional, raw) = split_optional(raw);
+            match expand(raw, &cwd) {
+                Ok(path) => hide.push(path),
+                Err(_) if optional => {}
+                Err(err) => return Err(format!("filesystem.hide: {err}")),
+            }
+        }
+
+        let seccomp = perms.seccomp.unwrap_or(Preset::Default);
+        let landlock = match perms.landlock {
+            Some(true) if seccomp == Preset::Nested => {
+                warn(
+                    "Landlock can't be combined with nested sandboxes (seccomp = \"nested\"); Landlock disabled",
+                );
+                false
+            }
+            Some(on) => on,
+            None => seccomp != Preset::Nested,
+        };
+        let wayland = if on(perms.wayland) {
+            wayland_socket(on(perms.x11))
+        } else {
+            None
+        };
+
         Ok(Spec {
             profile: profile_name.map(str::to_owned),
             command,
             state: profile.state.clone().filter(|s| !s.is_empty()),
-            wayland: on(perms.wayland),
+            app_id: app_id(profile_name),
+            wayland,
             audio: on(perms.audio),
+            pipewire: on(perms.audio) && on(perms.pipewire),
             gpu: on(perms.gpu),
-            network: on(perms.network),
-            seccomp: perms.seccomp.unwrap_or(Preset::Default),
+            network: perms.network.unwrap_or(Network::None),
+            seccomp,
+            landlock,
             devices: devices(profile, &cwd)?,
             env: environment(profile, env::vars_os()),
             x11: if on(perms.x11) { x11(&home) } else { None },
@@ -108,6 +145,7 @@ impl Spec {
                 own: profile.dbus.own.clone(),
             }),
             binds,
+            hide,
         })
     }
 
@@ -123,6 +161,50 @@ impl Spec {
             .map_err(|err| format!("reading {}: {err}", path.display()))?;
         toml::from_str(&text).map_err(|err| format!("decoding {}: {err}", path.display()))
     }
+}
+
+/// The app ID portals and the compositor know the sandbox by, from the
+/// profile name: `io.github.danielhejduk.tupper.firefox`.
+pub fn app_id(profile: Option<&str>) -> String {
+    let name = profile.unwrap_or("default");
+    let name = name
+        .strip_prefix(crate::profile::BUILTIN_PREFIX)
+        .unwrap_or(name);
+    // app IDs allow letters, digits and '_' in each dot-separated element,
+    // which mustn't start with a digit
+    let mut element: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if !element.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        element.insert(0, '_');
+    }
+    format!("io.github.danielhejduk.tupper.{element}")
+}
+
+/// Finds the compositor's socket. Warns when it is missing on a desktop,
+/// which on an X11 session is the usual reason graphical apps fail.
+fn wayland_socket(x11: bool) -> Option<PathBuf> {
+    let display = env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let display = if display.is_empty() {
+        "wayland-0".to_owned()
+    } else {
+        display
+    };
+    let socket = if display.starts_with('/') {
+        Some(PathBuf::from(display))
+    } else {
+        env::var_os("XDG_RUNTIME_DIR")
+            .filter(|d| !d.is_empty())
+            .map(|d| PathBuf::from(d).join(display))
+    };
+    let socket = socket.filter(|s| s.exists());
+    let x11_session = env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "x11")
+        || env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    if socket.is_none() && x11_session && !x11 {
+        warn("no Wayland socket found; on an X11 session, graphical apps need --x11");
+    }
+    socket
 }
 
 pub fn split_optional(raw: &str) -> (bool, &str) {
@@ -343,6 +425,35 @@ mod tests {
     }
 
     #[test]
+    fn app_ids() {
+        assert_eq!(app_id(None), "io.github.danielhejduk.tupper.default");
+        assert_eq!(
+            app_id(Some("builtin:firefox")),
+            "io.github.danielhejduk.tupper.firefox"
+        );
+        assert_eq!(
+            app_id(Some("my-app.v2")),
+            "io.github.danielhejduk.tupper.my_app_v2"
+        );
+        assert_eq!(app_id(Some("2048")), "io.github.danielhejduk.tupper._2048");
+    }
+
+    #[test]
+    fn landlock_and_nesting() {
+        let mut profile = Profile::default();
+        profile.permissions.seccomp = Some(Preset::Nested);
+        let spec = Spec::build(None, &profile, vec!["x".into()]).unwrap();
+        assert!(!spec.landlock);
+        profile.permissions.seccomp = Some(Preset::Default);
+        profile.permissions.landlock = Some(false);
+        assert!(
+            !Spec::build(None, &profile, vec!["x".into()])
+                .unwrap()
+                .landlock
+        );
+    }
+
+    #[test]
     fn spec_round_trips() {
         let mut profile = Profile::default();
         profile.permissions.wayland = Some(true);
@@ -351,12 +462,16 @@ mod tests {
         profile.dbus.talk = vec!["org.freedesktop.portal.*".into()];
         profile.filesystem.ro_bind = vec!["?/nonexistent".into(), "/usr".into()];
         profile.devices.paths = vec!["?/dev/surely-not-a-device".into()];
+        profile.filesystem.hide = vec!["/srv".into(), "?${TUPPER_SURELY_UNSET}".into()];
         profile
             .env
             .set
             .insert("A".into(), "line\nbreak \"quoted\"".into());
         let spec = Spec::build(Some("x"), &profile, vec!["app".into(), "--flag".into()]).unwrap();
-        assert!(spec.wayland && !spec.audio && !spec.network);
+        assert!(!spec.audio && !spec.pipewire && spec.network == Network::None);
+        assert!(spec.landlock);
+        assert_eq!(spec.hide, [PathBuf::from("/srv")]);
+        assert_eq!(spec.app_id, "io.github.danielhejduk.tupper.x");
         assert_eq!(spec.seccomp, Preset::Strict);
         assert_eq!(spec.binds.len(), 2);
         assert!(spec.binds[0].optional && spec.binds[0].ro);

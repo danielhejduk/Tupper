@@ -64,12 +64,54 @@ pub struct Permissions {
     pub audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
+    /// Share the PipeWire socket as well as PulseAudio's
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub network: Option<bool>,
+    pub pipewire: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dbus: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seccomp: Option<Preset>,
+    /// Restrict writes with Landlock as well as with mounts
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landlock: Option<bool>,
+}
+
+/// How the app reaches the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    /// No network, only a private loopback interface.
+    None,
+    /// The host's network, including services on its localhost.
+    Host,
+    /// Its own network namespace connected through pasta: the internet,
+    /// but not the host's localhost or abstract sockets.
+    Pasta,
+}
+
+impl<'de> Deserialize<'de> for Network {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Name(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(Network::Host),
+            Raw::Bool(false) => Ok(Network::None),
+            Raw::Name(name) => match name.as_str() {
+                "none" => Ok(Network::None),
+                "host" => Ok(Network::Host),
+                "pasta" => Ok(Network::Pasta),
+                _ => Err(serde::de::Error::custom(format!(
+                    "unknown network '{name}': use true, false, \"none\", \"host\" or \"pasta\""
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +149,9 @@ pub struct Filesystem {
     pub bind: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ro_bind: Vec<String>,
+    /// Host paths to replace with something empty
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,9 +209,11 @@ impl Profile {
                 x11: o.permissions.x11.or(b.permissions.x11),
                 audio: o.permissions.audio.or(b.permissions.audio),
                 gpu: o.permissions.gpu.or(b.permissions.gpu),
+                pipewire: o.permissions.pipewire.or(b.permissions.pipewire),
                 network: o.permissions.network.or(b.permissions.network),
                 dbus: o.permissions.dbus.or(b.permissions.dbus),
                 seccomp: o.permissions.seccomp.or(b.permissions.seccomp),
+                landlock: o.permissions.landlock.or(b.permissions.landlock),
             },
             devices: Devices {
                 webcam: o.devices.webcam.or(b.devices.webcam),
@@ -182,6 +229,7 @@ impl Profile {
             filesystem: Filesystem {
                 bind: merge_list(b.filesystem.bind, o.filesystem.bind),
                 ro_bind: merge_list(b.filesystem.ro_bind, o.filesystem.ro_bind),
+                hide: merge_list(b.filesystem.hide, o.filesystem.hide),
             },
             env: Env {
                 pass: merge_list(b.env.pass, o.env.pass),
@@ -499,7 +547,7 @@ mod tests {
         let r = lib.resolve("firefox").unwrap();
         assert!(!r.is_abstract);
         assert_eq!(r.profile.permissions.seccomp, Some(Preset::Nested));
-        assert_eq!(r.profile.permissions.network, Some(true));
+        assert_eq!(r.profile.permissions.network, Some(Network::Host));
         assert!(
             r.profile
                 .dbus
@@ -543,7 +591,7 @@ mod tests {
         .unwrap();
         let p = base.merge(over);
         assert_eq!(p.state.as_deref(), Some("a"));
-        assert_eq!(p.permissions.network, Some(false));
+        assert_eq!(p.permissions.network, Some(Network::None));
         assert_eq!(p.permissions.audio, Some(true));
         assert_eq!(p.env.set["A"], "1");
         assert_eq!(p.env.set["B"], "3");
@@ -577,6 +625,20 @@ mod tests {
     }
 
     #[test]
+    fn network_values() {
+        let parse = |v: &str| {
+            Profile::parse(&format!("[permissions]\nnetwork = {v}\n"), "t")
+                .map(|p| p.permissions.network)
+        };
+        assert_eq!(parse("true"), Ok(Some(Network::Host)));
+        assert_eq!(parse("false"), Ok(Some(Network::None)));
+        assert_eq!(parse("\"pasta\""), Ok(Some(Network::Pasta)));
+        assert_eq!(parse("\"none\""), Ok(Some(Network::None)));
+        assert!(parse("\"slirp\"").is_err());
+        assert!(parse("1").is_err());
+    }
+
+    #[test]
     fn system_sits_between_user_and_builtin() {
         let lib = library(
             &[("app", "extends = \"app\"\nstate = \"user\"\n")],
@@ -603,11 +665,11 @@ mod tests {
         let r = lib.resolve("firefox").unwrap();
         assert_eq!(
             r.profile.permissions.network,
-            Some(true),
+            Some(Network::Host),
             "browser turns it back on"
         );
         let r = lib.resolve("gui").unwrap();
-        assert_eq!(r.profile.permissions.network, Some(false));
+        assert_eq!(r.profile.permissions.network, Some(Network::None));
     }
 
     #[test]

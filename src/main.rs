@@ -1,9 +1,12 @@
 mod desktop;
 mod host;
 mod init;
+mod instance;
+mod landlock;
 mod profile;
 mod seccomp;
 mod spec;
+mod wayland;
 mod xdg;
 
 use std::env;
@@ -11,9 +14,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
-use crate::profile::{Library, Profile};
+use crate::profile::{Library, Network, Profile};
 use crate::seccomp::Preset;
 use crate::spec::Spec;
 
@@ -97,6 +100,19 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// List the running sandboxes
+    Ps,
+    /// Run a command inside a running sandbox [default: a shell]
+    Enter {
+        /// Process ID of the sandbox, from `tupper ps`
+        pid: u32,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        cmd: Vec<String>,
+    },
     /// List sandboxes with saved state
     List,
     /// Delete a sandbox's saved state
@@ -104,6 +120,10 @@ enum Command {
         #[arg(value_parser = parse_name)]
         name: String,
     },
+    /// Print a shell completion script
+    Completions { shell: clap_complete::Shell },
+    /// Print the man page
+    Man,
 }
 
 /// Options that override what a profile says.
@@ -125,6 +145,10 @@ struct SandboxOpts {
     /// Share a host path read-only
     #[arg(long, value_name = "PATH")]
     ro_bind: Vec<String>,
+
+    /// Cover a host path with an empty directory or file
+    #[arg(long, value_name = "PATH")]
+    hide: Vec<String>,
 
     /// Share a device node or directory under /dev
     #[arg(long, value_name = "PATH")]
@@ -152,12 +176,20 @@ struct SandboxOpts {
     #[arg(long, overrides_with = "x11")]
     no_x11: bool,
 
-    /// Allow audio through PipeWire or PulseAudio
+    /// Allow audio through PulseAudio (speakers and microphone)
     #[arg(long, overrides_with = "no_audio")]
     audio: bool,
     /// Deny audio
     #[arg(long, overrides_with = "audio")]
     no_audio: bool,
+
+    /// With audio, also share PipeWire, which reaches cameras and screen
+    /// capture streams too
+    #[arg(long, overrides_with = "no_pipewire")]
+    pipewire: bool,
+    /// Share only PulseAudio for audio
+    #[arg(long, overrides_with = "pipewire")]
+    no_pipewire: bool,
 
     /// Allow GPU acceleration
     #[arg(long, overrides_with = "no_gpu")]
@@ -173,12 +205,27 @@ struct SandboxOpts {
     #[arg(long, overrides_with = "dbus")]
     no_dbus: bool,
 
-    /// Allow network access
-    #[arg(long, overrides_with = "no_network")]
-    network: bool,
+    /// Allow network access: 'host' shares the host's network, 'pasta'
+    /// gives the sandbox its own, without the host's localhost
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "host",
+        overrides_with = "no_network"
+    )]
+    network: Option<Network>,
     /// Deny network access (loopback only)
     #[arg(long, overrides_with = "network")]
     no_network: bool,
+
+    /// Also restrict writes with Landlock
+    #[arg(long, overrides_with = "no_landlock")]
+    landlock: bool,
+    /// Don't use Landlock
+    #[arg(long, overrides_with = "landlock")]
+    no_landlock: bool,
 
     /// Allow webcams (/dev/video*)
     #[arg(long, overrides_with = "no_webcam")]
@@ -253,8 +300,14 @@ impl SandboxOpts {
         perms.audio = toggle(self.audio, self.no_audio);
         perms.gpu = toggle(self.gpu, self.no_gpu);
         perms.dbus = toggle(self.dbus, self.no_dbus);
-        perms.network = toggle(self.network, self.no_network);
+        perms.pipewire = toggle(self.pipewire, self.no_pipewire);
+        perms.network = if self.no_network {
+            Some(Network::None)
+        } else {
+            self.network
+        };
         perms.seccomp = self.seccomp;
+        perms.landlock = toggle(self.landlock, self.no_landlock);
 
         p.devices.webcam = toggle(self.webcam, self.no_webcam);
         p.devices.input = toggle(self.input, self.no_input);
@@ -264,6 +317,7 @@ impl SandboxOpts {
 
         p.filesystem.bind = paths(&self.bind);
         p.filesystem.ro_bind = paths(&self.ro_bind);
+        p.filesystem.hide = paths(&self.hide);
 
         for var in &self.env {
             match var.split_once('=') {
@@ -406,14 +460,30 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             dir,
             remove,
         }) => desktop::shim(&profile, name.as_deref(), dir.as_deref(), remove),
+        Some(Command::Ps) => host::ps(),
+        Some(Command::Enter { pid, cmd }) => host::enter(pid, cmd),
         Some(Command::List) => host::list(),
         Some(Command::RmState { name }) => host::rm_state(&name),
+        Some(Command::Completions { shell }) => {
+            let mut out = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "tupper", &mut out);
+            print_out(&String::from_utf8_lossy(&out))?;
+            Ok(0)
+        }
+        Some(Command::Man) => {
+            let mut out = Vec::new();
+            clap_mangen::Man::new(Cli::command())
+                .render(&mut out)
+                .map_err(|err| format!("rendering the man page: {err}"))?;
+            print_out(&String::from_utf8_lossy(&out))?;
+            Ok(0)
+        }
         None => run_adhoc(cli.profile.as_deref(), &cli.opts, cli.cmd),
     }
 }
 
-/// The sandbox's init process: `tupper --x-init RUNDIR UID GID`, started by
-/// the host side once the namespaces exist.
+/// The sandbox's init process: `tupper --x-init RUNDIR UID GID SYNC_FD`,
+/// started by the host side once the namespaces exist.
 fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let rundir = PathBuf::from(args.next().ok_or("--x-init: missing run directory")?);
     let mut id = |what: &str| -> Result<u32, String> {
@@ -423,8 +493,11 @@ fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             .ok_or_else(|| format!("--x-init: missing or bad {what}"))
     };
     let (uid, gid) = (id("uid")?, id("gid")?);
+    let sync = id("sync fd")? as i32;
+    // SAFETY: the host passes this descriptor to us and nothing else uses it
+    let sync = unsafe { std::os::fd::FromRawFd::from_raw_fd(sync) };
     let spec = Spec::load(&rundir)?;
-    init::run(&spec, &rundir, uid, gid)
+    init::run(&spec, &rundir, uid, gid, sync)
 }
 
 fn main() {
@@ -432,6 +505,9 @@ fn main() {
     let result = if args.peek().is_some_and(|a| a == host::INIT_FLAG) {
         args.next();
         init_main(args)
+    } else if args.peek().is_some_and(|a| a == host::PROXY_FLAG) {
+        args.next();
+        host::proxy_main(args)
     } else {
         dispatch(Cli::parse())
     };
@@ -448,7 +524,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("tupper").chain(args.iter().copied()))
@@ -464,7 +539,10 @@ mod tests {
         let cli = parse(&["--no-network", "ls", "-la", "--no-audio"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.cmd, ["ls", "-la", "--no-audio"]);
-        assert_eq!(cli.opts.layer().unwrap().permissions.network, Some(false));
+        assert_eq!(
+            cli.opts.layer().unwrap().permissions.network,
+            Some(Network::None)
+        );
         assert_eq!(cli.opts.layer().unwrap().permissions.audio, None);
 
         let cli = parse(&["-p", "offline", "./tool"]).unwrap();
@@ -518,10 +596,34 @@ mod tests {
     }
 
     #[test]
+    fn network_modes() {
+        let network = |args: &[&str]| {
+            parse(args)
+                .unwrap()
+                .opts
+                .layer()
+                .unwrap()
+                .permissions
+                .network
+        };
+        assert_eq!(network(&["--network", "x"]), Some(Network::Host));
+        assert_eq!(network(&["--network=pasta", "x"]), Some(Network::Pasta));
+        assert_eq!(
+            network(&["--network=pasta", "--no-network", "x"]),
+            Some(Network::None)
+        );
+        assert_eq!(network(&["x"]), None);
+        // the command isn't taken as the mode
+        let cli = parse(&["--network", "pasta"]).unwrap();
+        assert_eq!(cli.cmd, ["pasta"]);
+        assert!(parse(&["--network=bogus", "x"]).is_err());
+    }
+
+    #[test]
     fn toggles_and_overrides() {
         let cli = parse(&["--no-network", "--network", "--webcam", "x"]).unwrap();
         let layer = cli.opts.layer().unwrap();
-        assert_eq!(layer.permissions.network, Some(true));
+        assert_eq!(layer.permissions.network, Some(Network::Host));
         assert_eq!(layer.devices.webcam, Some(true));
         assert_eq!(layer.devices.usb, None);
 

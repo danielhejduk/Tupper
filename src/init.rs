@@ -1,10 +1,17 @@
+//! The sandbox's init process: builds the sandbox's filesystem, starts the
+//! app in it, passes signals on to it and reaps its children.
+
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use rustix::io::Errno;
 use rustix::ioctl::{Opcode, Updater, ioctl};
@@ -16,7 +23,9 @@ use rustix::net::{AddressFamily, SocketType, socket};
 use rustix::process::{Pid, WaitOptions, pivot_root, wait};
 use rustix::thread::{UnshareFlags, set_no_new_privs, unshare_unsafe};
 
-use crate::host::{DBUS_SOCKET, state_home, warn};
+use crate::host::{DBUS_SOCKET, RESOLV_CONF, WAYLAND_SOCKET, state_home, warn};
+use crate::landlock::Ruleset;
+use crate::profile::Network;
 use crate::seccomp::Filter;
 use crate::spec::Spec;
 use crate::{Context, exit_code};
@@ -38,27 +47,82 @@ const KEEP_PATHS: &[&str] = &[
 
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
 
-pub fn run(spec: &Spec, rundir: &Path, uid: u32, gid: u32) -> Result<i32, String> {
+/// The app, for the signal handlers; 0 until it is started.
+static APP_PID: AtomicI32 = AtomicI32::new(0);
+
+pub fn run(spec: &Spec, rundir: &Path, uid: u32, gid: u32, sync: OwnedFd) -> Result<i32, String> {
     let mut sandbox = Sandbox::new(spec, rundir, uid)?;
     let filter = Filter::new(spec.seccomp)?;
 
     let mut flags = UnshareFlags::NEWNS | UnshareFlags::NEWIPC;
-    if !spec.network {
+    if spec.network != Network::Host {
         flags |= UnshareFlags::NEWNET;
     }
-
+    // SAFETY: init is single-threaded
     unsafe { unshare_unsafe(flags) }.context(|| "creating mount namespace")?;
-    if !spec.network {
+    if spec.network != Network::Host {
         loopback_up().context(|| "bringing up loopback interface")?;
     }
+    // the host connects pasta to our network namespace and tells portals
+    // about us meanwhile
+    let mut sync = UnixStream::from(sync);
+    let mut byte = [0u8];
+    sync.write_all(b"r")
+        .and_then(|()| sync.read_exact(&mut byte))
+        .context(|| "waiting for the host")?;
+    drop(sync);
 
     sandbox.build(spec)?;
+    let ruleset = if spec.landlock {
+        let paths = writable_paths(spec, &sandbox.home, Some(&sandbox.runtime_dir));
+        let ruleset = Ruleset::new(&paths.iter().map(|p| sandbox.inside(p)).collect::<Vec<_>>())
+            .context(|| "setting up Landlock")?;
+        if ruleset.is_none() {
+            warn("this kernel has no Landlock; relying on mounts alone");
+        }
+        ruleset
+    } else {
+        None
+    };
     sandbox.enter()?;
 
-    match sandbox.spawn(spec, filter, uid, gid) {
-        Ok(app) => reap_until(app),
+    // Without a filter nothing stops TIOCSTI, which pushes input into the
+    // terminal; in a session of its own the app has no terminal to push to.
+    let new_session = filter.is_none() && tiocsti_allowed() && has_terminal();
+    let mut forwarded = vec![libc::SIGTERM, libc::SIGHUP];
+    if new_session {
+        // the terminal's Ctrl-C no longer reaches the app directly
+        forwarded.extend([libc::SIGINT, libc::SIGQUIT]);
+    }
+    for sig in forwarded {
+        // SAFETY: the handler only reads an atomic and calls kill, both
+        // async-signal-safe. Init is PID 1 of its namespace, so signals
+        // without a handler would be dropped.
+        unsafe {
+            signal_hook::low_level::register(sig, move || {
+                let pid = APP_PID.load(Ordering::SeqCst);
+                if pid > 0 {
+                    libc::kill(pid, sig);
+                }
+            })
+        }
+        .context(|| "installing signal handler")?;
+    }
+
+    match sandbox.spawn(spec, filter, ruleset, new_session, uid, gid) {
+        Ok(app) => {
+            APP_PID.store(app.as_raw_nonzero().get(), Ordering::SeqCst);
+            reap_until(app)
+        }
         Err(err) => {
-            eprintln!("tupper: running {}: {err}", spec.command[0]);
+            let program = &spec.command[0];
+            eprintln!("tupper: running {program}: {err}");
+            if err.kind() == std::io::ErrorKind::NotFound && program.contains('/') {
+                eprintln!(
+                    "tupper: {program} is not inside the sandbox; share its directory with \
+                     --ro-bind, or use a profile that shares the current directory (-p cli)"
+                );
+            }
             Ok(if err.kind() == std::io::ErrorKind::NotFound {
                 127
             } else {
@@ -68,8 +132,36 @@ pub fn run(spec: &Spec, rundir: &Path, uid: u32, gid: u32) -> Result<i32, String
     }
 }
 
+/// Where the app may write; Landlock denies writes anywhere else.
+pub fn writable_paths(spec: &Spec, home: &Path, runtime_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = PRIVATE_DIRS
+        .iter()
+        .filter_map(|(dir, _)| fs::canonicalize(dir).ok())
+        .collect();
+    paths.extend(["/dev", "/proc"].map(PathBuf::from));
+    paths.push(home.to_path_buf());
+    paths.extend(runtime_dir.map(Path::to_path_buf));
+    paths.extend(spec.binds.iter().filter(|b| !b.ro).map(|b| b.path.clone()));
+    // hidden directories are empty private ones
+    paths.extend(spec.hide.iter().cloned());
+    paths
+}
+
+/// Whether the kernel still lets programs push input with TIOCSTI;
+/// `dev.tty.legacy_tiocsti = 0` turns that off for everyone.
+fn tiocsti_allowed() -> bool {
+    fs::read_to_string("/proc/sys/dev/tty/legacy_tiocsti").map_or(true, |v| v.trim() != "0")
+}
+
+fn has_terminal() -> bool {
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+}
+
 struct Sandbox {
     root: PathBuf,
+    rundir: PathBuf,
     private: Vec<PathBuf>,
     home: PathBuf,
     runtime_dir: PathBuf,
@@ -107,6 +199,7 @@ impl Sandbox {
 
         Ok(Sandbox {
             root,
+            rundir: rundir.to_path_buf(),
             private,
             home,
             runtime_dir,
@@ -162,6 +255,26 @@ impl Sandbox {
             }
         }
 
+        // hidden directories become empty and private, so paths shared
+        // below can still be created in them
+        for path in &spec.hide {
+            let Ok(path) = fs::canonicalize(path) else {
+                continue;
+            };
+            if path == Path::new("/") || self.is_private(&path) {
+                continue;
+            }
+            if path.is_dir() {
+                tmpfs(&self.inside(&path), 0o755)?;
+                self.private.push(path);
+            } else {
+                let empty = self.rundir.join("empty");
+                touch(&empty)?;
+                bind_file(&empty, &self.inside(&path))?;
+                make_readonly(&self.root, &self.inside(&path), &[])?;
+            }
+        }
+
         let home = self.home.clone();
         self.private_dir(&home, 0o700)?;
         if let Some(name) = &spec.state {
@@ -174,11 +287,25 @@ impl Sandbox {
         self.env
             .push(("XDG_RUNTIME_DIR", Some(runtime_dir.display().to_string())));
 
+        let pasta = spec.network == Network::Pasta;
         for path in KEEP_PATHS {
             if let Ok(src) = fs::canonicalize(path)
                 && self.is_private(&src)
+                && !(pasta && *path == "/etc/resolv.conf")
             {
                 self.share(&src, true)?;
+            }
+        }
+        if pasta {
+            // the host's resolver may be on its localhost, which pasta
+            // keeps out; point the app at pasta's DNS forwarder instead
+            let target = fs::canonicalize("/etc/resolv.conf").unwrap_or("/etc/resolv.conf".into());
+            let inside = self.inside(&target);
+            if self.is_private(&target) || inside.exists() {
+                bind_file(&self.rundir.join(RESOLV_CONF), &inside)?;
+                make_readonly(&self.root, &inside, &[])?;
+            } else {
+                warn("can't replace /etc/resolv.conf; DNS may not work");
             }
         }
 
@@ -190,6 +317,20 @@ impl Sandbox {
                 Err(err) => return Err(format!("sharing {}: {err}", bind.path.display())),
             };
             self.share(&src, bind.ro)?;
+        }
+
+        // The app starts in the home directory when the current one isn't
+        // shared, which matters when it was given files relative to it.
+        let relative_file = spec
+            .command
+            .iter()
+            .any(|arg| !arg.starts_with(['/', '-']) && self.cwd.join(arg).exists());
+        if relative_file && !same_file(&self.cwd, &self.inside(&self.cwd)) {
+            warn(&format!(
+                "{} is not shared with the sandbox, so relative paths won't find your files \
+                 (share it with --bind . or --ro-bind .)",
+                self.cwd.display()
+            ));
         }
         Ok(())
     }
@@ -287,34 +428,39 @@ impl Sandbox {
         }
 
         self.env.push(("WAYLAND_DISPLAY", None));
-        if spec.wayland {
-            let display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-            let src = if display.starts_with('/') {
-                Some(PathBuf::from(&display))
+        if let Some(compositor) = &spec.wayland {
+            // the restricted socket from the compositor, if it gave one
+            let restricted = self.rundir.join(WAYLAND_SOCKET);
+            let src = if restricted.exists() {
+                restricted
             } else {
-                in_runtime(&display)
+                compositor.clone()
             };
-            match src.filter(|s| s.exists()) {
-                Some(src) => {
-                    let name = src.file_name().unwrap_or_default().to_owned();
-                    bind_file(&src, &self.inside(&runtime_dir.join(&name)))?;
-                    self.env
-                        .push(("WAYLAND_DISPLAY", Some(name.to_string_lossy().into())));
-                }
-                None => warn("Wayland socket not found; Wayland disabled"),
-            }
+            let name = compositor.file_name().unwrap_or_default().to_owned();
+            bind_file(&src, &self.inside(&runtime_dir.join(&name)))?;
+            self.env
+                .push(("WAYLAND_DISPLAY", Some(name.to_string_lossy().into())));
         }
 
         if spec.audio {
+            let mut names = vec!["pulse/native"];
+            if spec.pipewire {
+                names.push("pipewire-0");
+            }
             let mut found = false;
-            for name in ["pipewire-0", "pulse/native"] {
+            for name in names {
                 if let Some(src) = in_runtime(name).filter(|s| s.exists()) {
                     bind_file(&src, &self.inside(&runtime_dir.join(name)))?;
                     found = true;
                 }
             }
             if !found {
-                warn("no PipeWire or PulseAudio socket found; audio disabled");
+                warn(if spec.pipewire {
+                    "no PulseAudio or PipeWire socket found; audio disabled"
+                } else {
+                    "no PulseAudio socket found; audio disabled (with PipeWire, install \
+                     pipewire-pulse, or allow --pipewire)"
+                });
             }
         }
 
@@ -324,6 +470,14 @@ impl Sandbox {
             bind_file(&src, &self.inside(&dst))?;
             let address = format!("unix:path={}", dst.display());
             self.env.push(("DBUS_SESSION_BUS_ADDRESS", Some(address)));
+
+            // files the app gets from the file chooser portal
+            let documents = in_runtime("doc/by-app").map(|d| d.join(&spec.app_id));
+            if let Some(documents) = documents.filter(|d| d.is_dir()) {
+                let target = self.inside(&runtime_dir.join("doc"));
+                mkdir(&target, 0o700)?;
+                bind(&documents, &target, false)?;
+            }
         }
         Ok(())
     }
@@ -364,6 +518,8 @@ impl Sandbox {
         &self,
         spec: &Spec,
         filter: Option<Filter>,
+        ruleset: Option<Ruleset>,
+        new_session: bool,
         uid: u32,
         gid: u32,
     ) -> std::io::Result<Pid> {
@@ -393,13 +549,21 @@ impl Sandbox {
         let uid_map = format!("{uid} 0 1\n");
         let gid_map = format!("{gid} 0 1\n");
 
+        // SAFETY: between fork and exec this only makes system calls; the
+        // map strings were formatted beforehand.
         unsafe {
             cmd.pre_exec(move || {
+                if new_session {
+                    rustix::process::setsid()?;
+                }
                 unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNS)?;
                 let _ = fs::write("/proc/self/setgroups", "deny");
                 fs::write("/proc/self/uid_map", &uid_map)?;
                 fs::write("/proc/self/gid_map", &gid_map)?;
                 set_no_new_privs(true)?;
+                if let Some(ruleset) = &ruleset {
+                    ruleset.restrict_self()?;
+                }
                 if let Some(filter) = &filter {
                     filter.install()?;
                 }
@@ -420,6 +584,15 @@ fn reap_until(app: Pid) -> Result<i32, String> {
             Ok(_) | Err(Errno::INTR) => {}
             Err(err) => return Err(format!("waiting for app: {err}")),
         }
+    }
+}
+
+/// Whether two paths are the same directory, as a bind mount shows it.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
 }
 
@@ -571,7 +744,7 @@ fn loopback_up() -> rustix::io::Result<()> {
     };
     req.name[..2].copy_from_slice(b"lo");
 
-    // both ioctls take `struct ifreq` which `IfReq` matches in
+    // SAFETY: both ioctls take `struct ifreq`, which `IfReq` matches in
     // layout for the fields the kernel uses here.
     unsafe {
         ioctl(&sock, Updater::<SIOCGIFFLAGS, IfReq>::new(&mut req))?;
